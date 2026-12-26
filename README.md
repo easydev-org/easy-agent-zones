@@ -41,6 +41,7 @@ runsvdir (PID 1)
 | `127.0.0.1:<port>` | 自己 zone 的服务（loopback 独立） |
 | `10.200.0.1:53` | 网关 DNS（`zoneNNN.zonelocal` → `10.200.0.1`） |
 | `10.200.0.1:80` + `Host: 8080--zone002.zonelocal` | 经网关访问 zone-002 的 8080 |
+| `10.200.0.1:80` + `Host: 10.200.0.1` 等 IP 字面量 | ❌ 403（禁止以 IP 访问网关，必须用 `*.zonelocal` 域名） |
 | 直连 `10.200.2.2:8080`（其他 zone IP） | ❌ bridge port isolation 阻断 |
 | 访问 `172.18.x.x` / 外网 | 经 uplink + SNAT 出网 |
 

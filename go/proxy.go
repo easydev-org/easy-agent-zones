@@ -31,6 +31,24 @@ func podHostPatterns() (portRe, zoneRe *regexp.Regexp) {
 	return
 }
 
+// hostOnly strips an optional :port from a Host header value.
+func hostOnly(host string) string {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		return h
+	}
+	return strings.Trim(host, "[]")
+}
+
+// isIPHost reports whether a Host header is a bare IP literal (IPv4 or IPv6)
+// rather than a DNS name. Requests addressed to the gateway by IP are refused:
+// zones may only reach other zones through *.zonelocal host names.
+func isIPHost(host string) bool {
+	if host == "" {
+		return true
+	}
+	return net.ParseIP(hostOnly(host)) != nil
+}
+
 func isOpencodeHost(host string) bool {
 	host = strings.ToLower(host)
 	if i := strings.LastIndex(host, ":"); i >= 0 {
@@ -80,6 +98,10 @@ func podProxy(gateway, opencode string) http.Handler {
 	portRe, zoneRe := podHostPatterns()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := r.Host
+		if isIPHost(host) {
+			http.Error(w, "Forbidden: IP access is not allowed; use a *.zonelocal host name", http.StatusForbidden)
+			return
+		}
 		if m := portRe.FindStringSubmatch(host); m != nil {
 			r.Host = m[1] + "--zone" + m[2] + ".zonelocal"
 			gw.ServeHTTP(w, r)
@@ -104,6 +126,10 @@ func podProxy(gateway, opencode string) http.Handler {
 func gatewayProxy() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := r.Host
+		if isIPHost(host) {
+			http.Error(w, "Forbidden: IP access is not allowed; use <port>--zoneNNN.zonelocal or zoneNNN.zonelocal", http.StatusForbidden)
+			return
+		}
 		if m := gwPortRe.FindStringSubmatch(host); m != nil {
 			newReverseProxy(fmt.Sprintf("%s.%s.2:%s", zoneSubnet, m[2], m[1])).ServeHTTP(w, r)
 			return
