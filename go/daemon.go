@@ -21,6 +21,7 @@ import (
 
 	"github.com/creack/pty"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -933,7 +934,9 @@ func (d *Daemon) serveSocket() error {
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", sockPath, err)
 	}
-	_ = os.Chmod(sockPath, 0o666)
+	// Only root (the operator / zonectl) may talk to the control socket;
+	// zone processes run as uid 1..N and must not control other zones.
+	_ = os.Chmod(sockPath, 0o600)
 	logf("listening on %s", sockPath)
 	for {
 		c, err := ln.Accept()
@@ -974,8 +977,35 @@ func (d *Daemon) requireZone(c net.Conn, name string) *Zone {
 	return z
 }
 
+// peerUID returns the uid of the peer of a Unix socket connection.
+func peerUID(c net.Conn) (int, bool) {
+	uc, ok := c.(*net.UnixConn)
+	if !ok {
+		return -1, false
+	}
+	raw, err := uc.SyscallConn()
+	if err != nil {
+		return -1, false
+	}
+	uid := -1
+	got := false
+	_ = raw.Control(func(fd uintptr) {
+		cred, err := unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
+		if err == nil {
+			uid = int(cred.Uid)
+			got = true
+		}
+	})
+	return uid, got
+}
+
 func (d *Daemon) handleClient(c net.Conn) {
 	defer c.Close()
+	if uid, ok := peerUID(c); ok && uid != 0 {
+		// Reject non-root clients (zone processes).
+		writeJSON(c, apiResponse{OK: false, Error: "permission denied: control socket is root-only"})
+		return
+	}
 	req, br, err := readInitialJSON(c)
 	if err != nil {
 		return

@@ -102,7 +102,7 @@ func startCgroupServer() *cgServer {
 		logf("WARN: cgroup server listen: %v", err)
 		return s
 	}
-	_ = os.Chmod(cgSockPath(), 0o666)
+	_ = os.Chmod(cgSockPath(), 0o600)
 	s.ready = true // cgroupSetup already ran before listen
 	go func() {
 		for {
@@ -118,6 +118,10 @@ func startCgroupServer() *cgServer {
 
 func (s *cgServer) handle(c net.Conn) {
 	defer c.Close()
+	if uid, ok := peerUID(c); ok && uid != 0 {
+		_ = writeJSONLine(c, cgResponse{OK: false, Error: "permission denied"})
+		return
+	}
 	br := bufio.NewReader(c)
 	line, err := br.ReadBytes('\n')
 	if err != nil {

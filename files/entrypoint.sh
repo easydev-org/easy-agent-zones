@@ -11,6 +11,8 @@ ln -sfn zone-daemon /root/zones/bin/zonectl
 ln -sfn zone-daemon /root/zones/bin/clean-restart
 rm -rf /root/zones/bin/__pycache__ 2>/dev/null || true
 
+chmod 755 /root 2>/dev/null || true
+
 # 2. /etc/service（可能被 PVC 覆盖）：补齐 runit 服务定义
 #    zone-network 总是覆盖（启动命令可能随版本变化）；sandbox-caddy 已并入 zone-daemon
 for svc in keepalive nix-daemon zone-network; do
