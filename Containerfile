@@ -43,14 +43,15 @@ RUN mkdir -p /root/.config/nix && \
 
 # 运行期只保留 zone 基础设施需要的工具：
 #   runit      runsvdir / runsv / sv（PID 1 + 每 zone 服务管理）
+#   ripgrep    所有 zone 共享的 /nix/store 中的 rg（opencode grep/glob/fs.find）
 # 其余能力（bridge/veth、nftables、DNS、两个 HTTP 代理、exec/Landlock、控制接口）
 # 全部由 Go 二进制 zone-daemon 内置实现。
 RUN set -e; \
     export PATH=/nix/var/nix/profiles/default/bin:$PATH; \
     P=/nix/var/nix/profiles/zones; \
-    nix profile add --no-warn-dirty --profile "$P" --priority 10 nixpkgs#runit; \
+    nix profile add --no-warn-dirty --profile "$P" --priority 10 nixpkgs#runit nixpkgs#ripgrep; \
     ls -la /nix/var/nix/profiles/zones/bin/runsvdir \
-           /nix/var/nix/profiles/zones/bin/runsv
+           /nix/var/nix/profiles/zones/bin/runsv /nix/var/nix/profiles/zones/bin/rg
 
 # ---- 编译 Go 版 zone-daemon（go 只在构建期临时使用，不进入运行期 profile）----
 COPY go/ /build/go/
