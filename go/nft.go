@@ -4,11 +4,19 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"strings"
 
 	"github.com/google/nftables"
 	"github.com/google/nftables/expr"
 	"golang.org/x/sys/unix"
 )
+
+// zoneTableName returns an nftables table name unique to this zone subnet so a
+// second (test) instance does not overwrite the production SNAT table in the
+// pod netns.
+func zoneTableName() string {
+	return "zones_" + strings.ReplaceAll(zoneSubnet, ".", "_")
+}
 
 func nftIfname(name string) []byte {
 	b := make([]byte, 16)
@@ -116,10 +124,11 @@ func nftPodSNAT(wan string) error {
 	if err != nil {
 		return err
 	}
-	const tableName = "zones"
+	tableName := zoneTableName()
 	if tables, err := c.ListTables(); err == nil {
 		for _, t := range tables {
-			if t.Name == tableName && t.Family == nftables.TableFamilyIPv4 {
+			// Remove our own table, and the legacy shared "zones" table once.
+			if (t.Name == tableName || t.Name == "zones") && t.Family == nftables.TableFamilyIPv4 {
 				c.DelTable(t)
 			}
 		}

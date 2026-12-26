@@ -190,7 +190,7 @@ func (d *Daemon) setupUplink() error {
 	if err := netlink.RouteReplace(rt); err != nil {
 		return fmt.Errorf("uplink default route: %w", err)
 	}
-	if err := nftEnsureSNAT("zones", uplinkHolder, []*net.IPNet{mustCIDR(zoneSubnet + ".0.0/16"), mustCIDR(uplinkNet + ".0.0/16")}); err != nil {
+	if err := nftEnsureSNAT(zoneTableName(), uplinkHolder, []*net.IPNet{mustCIDR(zoneSubnet + ".0.0/16"), mustCIDR(uplinkNet + ".0.0/16")}); err != nil {
 		return fmt.Errorf("uplink nftables: %w", err)
 	}
 	logf("uplink configured: %s %s -> default via %s", uplinkHolder, uplinkIP, uplinkPodIP)
