@@ -131,6 +131,7 @@ func readInitialJSON(c net.Conn) (*apiRequest, *bufio.Reader, error) {
 
 func writeJSON(c net.Conn, v any) {
 	b, _ := json.Marshal(v)
+	b = append(b, '\n')
 	_, _ = c.Write(b)
 }
 
