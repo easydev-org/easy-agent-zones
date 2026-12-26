@@ -49,6 +49,7 @@ type apiRequestExt struct {
 	Rows       int               `json:"rows,omitempty"`
 	Cols       int               `json:"cols,omitempty"`
 	KeepFiles  bool              `json:"keep_files,omitempty"`
+	FsOp       string            `json:"fs_op,omitempty"`
 	OutputFile string            `json:"output_file,omitempty"`
 	Env        map[string]string `json:"env,omitempty"`
 	SpawnID    string            `json:"spawn_id,omitempty"`
@@ -167,9 +168,12 @@ func (d *Daemon) apiFs(c net.Conn, req *apiRequestExt) {
 	if z == nil {
 		return
 	}
-	_, err := zonePath(z, "/")
-	if err != nil {
-		writeJSON(c, apiResponse{OK: false, Error: err.Error()})
+	op := req.FsOp
+	if op == "" {
+		op = req.Op
+	}
+	if op == "" || op == "fs" {
+		writeJSON(c, apiResponse{OK: false, Error: "missing fs_op"})
 		return
 	}
 	path := req.Path
@@ -178,8 +182,18 @@ func (d *Daemon) apiFs(c net.Conn, req *apiRequestExt) {
 	} else if !filepath.IsAbs(path) {
 		path = filepath.Join(z.Dir(), path)
 	}
+	if _, err := zonePath(z, path); err != nil {
+		writeJSON(c, apiResponse{OK: false, Error: err.Error()})
+		return
+	}
+	if req.Dest != "" {
+		if _, err := zonePath(z, req.Dest); err != nil {
+			writeJSON(c, apiResponse{OK: false, Error: err.Error()})
+			return
+		}
+	}
 	helperReq := fsHelperRequest{
-		Op:     req.Op,
+		Op:     op,
 		Path:   path,
 		Dest:   req.Dest,
 		Offset: req.Offset,
