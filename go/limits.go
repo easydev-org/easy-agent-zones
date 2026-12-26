@@ -18,13 +18,16 @@ import (
 //
 // In a non-privileged pod /sys/fs/cgroup is mounted read-only, so memory.max /
 // cpu.max cannot be used. Instead the holder process:
-//   - watches the summed RSS of every process whose uid belongs to a zone and
-//     SIGKILLs the whole zone (all processes of that uid) when it exceeds the
-//     zone's memory limit ("OOM" equivalent, soft: sampled every 200ms);
+//   - watches the summed RSS of every process whose uid belongs to a zone and,
+//     when it exceeds the zone's memory limit, kills the single largest-RSS
+//     process (SIGKILL) like the kernel OOM killer, waits 500ms and re-checks;
+//     if still over the limit it kills the next largest, leaving the rest of
+//     the zone (shell, runsv, other services) alive;
 //   - throttles CPU by SIGSTOP/SIGCONT sampling when a zone exceeds its CPU
 //     quota (cores);
-//   - sets RLIMIT_NPROC on zone processes (via __zone-exec / prlimit) so fork
-//     fails with EAGAIN once the zone's process/thread count hits the limit.
+//   - sets RLIMIT_NPROC on zone processes (via __zone-exec) so new forks/threads
+//     fail with EAGAIN once the zone's process/thread count hits the limit;
+//     existing processes are never killed by this limit.
 //
 // These are best-effort: a burst between two samples can briefly exceed the
 // memory limit, and RSS double-counts shared pages. They never affect other
@@ -144,20 +147,67 @@ func zonePids(uid int) []int {
 	return pids
 }
 
+type procRSSInfo struct {
+	pid  int
+	rss  int64
+	comm string
+	cmd  string
+}
+
+// zoneProcList returns all processes of a zone uid with their RSS, sorted by
+// RSS descending.
+func zoneProcList(uid int) []procRSSInfo {
+	var out []procRSSInfo
+	entries, _ := os.ReadDir("/proc")
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid <= 1 || procUID(pid) != uid {
+			continue
+		}
+		rss := procRSS(pid)
+		comm := ""
+		if b, err := os.ReadFile(filepath.Join("/proc", e.Name(), "comm")); err == nil {
+			comm = strings.TrimSpace(string(b))
+		}
+		cmd := ""
+		if b, err := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline")); err == nil {
+			cmd = strings.TrimSpace(strings.ReplaceAll(string(b), "\x00", " "))
+		}
+		if cmd == "" {
+			cmd = "[" + comm + "]"
+		}
+		if len(cmd) > 120 {
+			cmd = cmd[:120] + "..."
+		}
+		out = append(out, procRSSInfo{pid: pid, rss: rss, comm: comm, cmd: cmd})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].rss != out[j].rss {
+			return out[i].rss > out[j].rss
+		}
+		return out[i].pid < out[j].pid
+	})
+	return out
+}
+
 type oomState struct {
 	last    time.Time
 	backoff time.Duration
 }
 
 type limitManager struct {
-	d       *Daemon
-	mu      sync.Mutex
-	oom     map[string]*oomState
-	cpuBusy map[string]bool
+	d        *Daemon
+	mu       sync.Mutex
+	oom      map[string]*oomState
+	cpuBusy  map[string]bool
+	lastKill map[string]time.Time
 }
 
 func newLimitManager(d *Daemon) *limitManager {
-	return &limitManager{d: d, oom: map[string]*oomState{}, cpuBusy: map[string]bool{}}
+	return &limitManager{d: d, oom: map[string]*oomState{}, cpuBusy: map[string]bool{}, lastKill: map[string]time.Time{}}
 }
 
 func (m *limitManager) start() {
@@ -165,76 +215,59 @@ func (m *limitManager) start() {
 	go m.cpuLoop()
 }
 
-// memoryLoop samples RSS every 100ms and kills any zone above its limit.
+// memoryLoop samples RSS every 100ms. When a zone exceeds its memory limit it
+// behaves like the kernel OOM killer: pick the process with the largest RSS in
+// that zone and SIGKILL only that process, wait a short cool-down and re-check;
+// if the zone is still above the limit, kill the next largest, and so on.
+// Other processes in the zone (shell, runsv, runsvdir, other services) stay.
 func (m *limitManager) memoryLoop() {
 	t := time.NewTicker(memSampleInterval)
 	defer t.Stop()
 	for range t.C {
-		snap := snapshotProcs()
 		for _, z := range m.d.zones.List() {
 			if z.MemoryMax <= 0 {
 				continue
 			}
-			pi := snap[z.UID()]
-			if pi == nil || pi.rss <= z.MemoryMax {
+			m.mu.Lock()
+			lk := m.lastKill[z.Name]
+			m.mu.Unlock()
+			if time.Since(lk) < 500*time.Millisecond {
 				continue
 			}
-			m.killZoneOOM(z, pi.rss)
+			procs := zoneProcList(z.UID())
+			var total int64
+			for _, p := range procs {
+				total += p.rss
+			}
+			if total <= z.MemoryMax || len(procs) == 0 {
+				continue
+			}
+			m.killLargestOOM(z, procs, total)
 		}
 	}
 }
 
-// killZoneOOM logs the event and SIGKILLs every process of the zone uid. It
-// then restarts the zone's runsvdir (if it has services) after a backoff so a
-// service that immediately exceeds the limit again does not spin.
-func (m *limitManager) killZoneOOM(z *Zone, rss int64) {
-	m.mu.Lock()
-	st := m.oom[z.Name]
-	if st == nil {
-		st = &oomState{}
-		m.oom[z.Name] = st
-	}
+// killLargestOOM kills the single largest-RSS process of the zone and records
+// the event. It does not kill the whole zone and leaves runsvdir/runsv alone.
+func (m *limitManager) killLargestOOM(z *Zone, procs []procRSSInfo, total int64) {
+	victim := procs[0]
 	now := time.Now()
-	if now.Sub(st.last) > 2*time.Minute {
-		st.backoff = 0
-	}
-	st.last = now
-	backoff := st.backoff
-	if backoff == 0 {
-		backoff = 2 * time.Second
-	} else {
-		backoff *= 2
-		if backoff > 30*time.Second {
-			backoff = 30 * time.Second
-		}
-	}
-	st.backoff = backoff
+	m.mu.Lock()
+	m.lastKill[z.Name] = now
 	m.mu.Unlock()
 
-	msg := fmt.Sprintf("%s OOM: zone %s (id=%d uid=%d) rss=%s > limit=%s, killing all zone processes; runsvdir restart in %s",
-		now.Format(time.RFC3339), z.Name, z.ID, z.UID(), fmtBytes(rss), fmtBytes(z.MemoryMax), backoff)
-	victims := zoneProcs(z.UID())
+	msg := fmt.Sprintf("%s OOM: zone %s (id=%d uid=%d) rss=%s > limit=%s; killing largest process %d:%s (rss=%s)",
+		now.Format(time.RFC3339), z.Name, z.ID, z.UID(), fmtBytes(total), fmtBytes(z.MemoryMax),
+		victim.pid, victim.cmd, fmtBytes(victim.rss))
 	logf("%s", msg)
-	m.appendEvent(z, fmt.Sprintf("%s victims=%s", msg, formatVictims(victims)))
+	m.appendEvent(z, msg)
 	writeLastOOM(z, oomRecord{
 		Time: now.Format(time.RFC3339), Zone: z.Name, ID: z.ID, UID: z.UID(),
-		RSSBytes: rss, Limit: z.MemoryMax, Kind: "service", Victims: victims,
+		RSSBytes: total, Limit: z.MemoryMax, Kind: "service", Exit: 137,
+		VictimPID: victim.pid, VictimRSS: victim.rss,
+		Victims: []string{fmt.Sprintf("%d:%s (rss=%s)", victim.pid, victim.cmd, fmtBytes(victim.rss))},
 	})
-	killByUID(z.UID())
-	m.d.mu.Lock()
-	if cmd, ok := m.d.children[z.Name]; ok {
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		delete(m.d.children, z.Name)
-	}
-	m.d.mu.Unlock()
-
-	if len(listZoneServices(z)) > 0 {
-		time.AfterFunc(backoff, func() {
-			m.d.ensureZoneServices(z)
-		})
-	}
+	_ = syscall.Kill(victim.pid, syscall.SIGKILL)
 }
 
 // zoneProcs returns "pid:cmdline" descriptions for every process of a zone uid.
@@ -277,15 +310,17 @@ func formatVictims(v []string) string {
 }
 
 type oomRecord struct {
-	Time     string   `json:"time"`
-	Zone     string   `json:"zone"`
-	ID       int      `json:"id"`
-	UID      int      `json:"uid"`
-	RSSBytes int64    `json:"rss_bytes"`
-	Limit    int64    `json:"limit_bytes"`
-	Kind     string   `json:"kind"` // "exec" or "service"
-	Exit     int      `json:"exit_code,omitempty"`
-	Victims  []string `json:"victims,omitempty"`
+	Time      string   `json:"time"`
+	Zone      string   `json:"zone"`
+	ID        int      `json:"id"`
+	UID       int      `json:"uid"`
+	RSSBytes  int64    `json:"rss_bytes"`
+	Limit     int64    `json:"limit_bytes"`
+	Kind      string   `json:"kind"` // "exec" or "service"
+	Exit      int      `json:"exit_code,omitempty"`
+	VictimPID int      `json:"victim_pid,omitempty"`
+	VictimRSS int64    `json:"victim_rss_bytes,omitempty"`
+	Victims   []string `json:"victims,omitempty"`
 }
 
 func writeLastOOM(z *Zone, rec oomRecord) {

@@ -135,9 +135,9 @@ zone 内环境变量：`ZONE_NAME=<name>`、`ZONE_DOMAIN=<domain>`、`ZONE_FQDN=
 
 | 限制 | 默认来源 | 实现 | 超限行为 |
 |---|---|---|---|
-| 内存 `ZONE_MEMORY_MAX` | `config.env` / 环境变量，默认不限 | holder 每 100ms 汇总每个 zone uid 的 RSS；`zone-daemon exec` 另用 wait4 `ru_maxrss` 检查峰值 | **SIGKILL 该 zone 的 uid 的全部进程**（exec、runsvdir、runsv、服务全部杀掉），记录到 `/home/<zone>/logs/oom.log`；若有服务则按 2s→4s→8s…（最大 30s）退避重启 runsvdir；exec 返回 137 |
+| 内存 `ZONE_MEMORY_MAX` | `config.env` / 环境变量，默认不限 | holder 每 100ms 汇总每个 zone uid 的 RSS；`zone-daemon exec` 另用 wait4 `ru_maxrss` 检查峰值 | 效仿内核 OOM killer：**只 SIGKILL 该 zone 中 RSS 最大的那个进程**，500ms 后重新检查，若仍超限再杀下一个最大的，直到 zone 总内存回到限额以内；其它进程（shell、runsv、其它服务）不受影响。事件记录到 `/home/<zone>/logs/oom.log` 与 `last_oom.json`（含 `victim_pid` / `victim_rss_bytes`）；被杀的 `exec` 返回 137 |
 | CPU `ZONE_CPU_MAX` | 默认不限（单位：核，如 `0.5` / `2`） | 每 100ms 采样 zone uid 的 utime+stime，超配额时对 zone 进程 SIGSTOP，按超出量暂停后 SIGCONT | 限制平均 CPU（不是瞬间硬限，暂停最长 2s） |
-| 进程数 `ZONE_PIDS_MAX` | 默认不限 | `zone-exec` 给进程设置 `RLIMIT_NPROC`（按 uid 计数，含线程） | fork 返回 `EAGAIN` |
+| 进程数 `ZONE_PIDS_MAX` | 默认不限 | `zone-exec` 给进程设置 `RLIMIT_NPROC`（按 uid 计数，进程和线程都算，和 cgroup pids.max 语义一致） | **只阻止创建新进程/线程**（fork/clone 返回 `EAGAIN`），不会杀已有进程；已运行的 shell、服务继续工作 |
 
 用法：
 
@@ -156,20 +156,20 @@ zonectl list              # 名字 / id / ip
 
 被软 OOM 杀掉后，zone 内和宿主侧都能看到记录：
 
-- **zone 内**（重新 `zonectl enter` / `exec <zone>` 后）：
-  - `cat $HOME/logs/oom.log`：每次 OOM 一行，包含时间、zone、id/uid、RSS 与限额、以及**被杀进程列表**（`pid:命令行`）
-  - `cat $HOME/last_oom.json`：最近一次 OOM 的结构化记录（`time` / `zone` / `rss_bytes` / `limit_bytes` / `kind`：`service` 或 `exec` / `exit_code` / `victims`）
+- **zone 内**（`zonectl enter` / `exec <zone>` 后）：
+  - `cat $HOME/logs/oom.log`：每次 OOM 一行，包含时间、zone、id/uid、RSS 与限额、以及**被杀的进程**（`killing largest process <pid>:<命令行> (rss=...)`）
+  - `cat $HOME/last_oom.json`：最近一次 OOM 的结构化记录（`time` / `zone` / `rss_bytes` / `limit_bytes` / `kind`：`service` 或 `exec` / `exit_code` / `victim_pid` / `victim_rss_bytes` / `victims`）
 - **宿主 / 运维侧**：
   - `zonectl oomlog <zone> [lines]`：打印上次 OOM 记录 + 最近日志行
   - `zonectl limits <zone>`：限额后面附带上次 OOM 摘要与被杀进程
   - `kubectl -n sandbox logs dev -c dev`：daemon 日志里有 `[zone-daemon] ... OOM: zone ...` 行
-- 注意：被杀的是该 zone uid 的**全部进程**，所以当时正在运行的 shell 也会被杀，退出码为 137（`128+9`）；重新进入 zone 后即可查看上述文件。文件属于该 zone（uid），不会影响其他 zone。
+- 注意：被杀的是**当时 RSS 最大的那个进程**；如果被杀的是某个 `exec` 本身，该 exec 返回码为 137（`128+9`）。文件属于该 zone（uid），不会影响其他 zone。
 
 也可以全局设置默认值（`/root/zones/config.env` 或环境变量）：
 `ZONE_MEMORY_MAX=16g`、`ZONE_CPU_MAX=2`、`ZONE_PIDS_MAX=512`。不设置 = 不限；
 已存在的 zone 若未单独设置限制（值为 0），启动时会继承这些默认值。
-**说明**：这是软限制——内存每 100ms 采样一次（常驻服务在两次采样间可能短暂超限；`exec` 的短命进程靠 `ru_maxrss` 峰值检查覆盖），RSS 会重复计入共享页；
-被 OOM 杀掉的 zone 的 `exec` 返回码为 137。真正的内核级硬限制仍需 cgroup v2 可写（需要特权或集群侧委托）。
+**说明**：这是软限制——内存每 100ms 采样一次（两次采样间可能短暂超限；`exec` 的短命进程靠 `ru_maxrss` 峰值检查覆盖），RSS 会重复计入共享页；
+被杀的 `exec` 返回码为 137。真正的内核级硬限制仍需 cgroup v2 可写（需要特权或集群侧委托）。
 
 ### zone 域名
 
