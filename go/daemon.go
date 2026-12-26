@@ -657,6 +657,11 @@ func (d *Daemon) execInZone(z *Zone, cwd string, argv []string, timeout time.Dur
 				_, _ = f.WriteString(msg + "\n")
 				_ = f.Close()
 			}
+			writeLastOOM(z, oomRecord{
+				Time: time.Now().Format(time.RFC3339), Zone: z.Name, ID: z.ID, UID: z.UID(),
+				RSSBytes: peak, Limit: z.MemoryMax, Kind: "exec", Exit: 137,
+				Victims: []string{fmt.Sprintf("exec:%s", strings.Join(argv, " "))},
+			})
 			return 137, nil
 		}
 		if err != nil {
@@ -894,15 +899,30 @@ type apiResponse struct {
 	ID       int              `json:"id,omitempty"`
 	IP       string           `json:"ip,omitempty"`
 	Limits   []zoneLimits     `json:"limits,omitempty"`
+	Zone     string           `json:"zone,omitempty"`
+	LastOOM  *oomRecord       `json:"last_oom,omitempty"`
 }
 
 type zoneLimits struct {
-	Name      string  `json:"name"`
-	ID        int     `json:"id"`
-	IP        string  `json:"ip"`
-	MemoryMax int64   `json:"memory_max"`
-	CPUMax    float64 `json:"cpu_max"`
-	PidsMax   int64   `json:"pids_max"`
+	Name      string     `json:"name"`
+	ID        int        `json:"id"`
+	IP        string     `json:"ip"`
+	MemoryMax int64      `json:"memory_max"`
+	CPUMax    float64    `json:"cpu_max"`
+	PidsMax   int64      `json:"pids_max"`
+	LastOOM   *oomRecord `json:"last_oom,omitempty"`
+}
+
+func (d *Daemon) lastOOM(z *Zone) *oomRecord {
+	b, err := os.ReadFile(filepath.Join(z.Dir(), "last_oom.json"))
+	if err != nil {
+		return nil
+	}
+	var r oomRecord
+	if json.Unmarshal(b, &r) != nil {
+		return nil
+	}
+	return &r
 }
 
 func (d *Daemon) serveSocket() error {
@@ -977,15 +997,32 @@ func (d *Daemon) handleClient(c net.Conn) {
 		for _, z := range d.zones.List() {
 			names = append(names, fmt.Sprintf("%s\t%d\t%s", z.Name, z.ID, z.IP()))
 			lims = append(lims, zoneLimits{Name: z.Name, ID: z.ID, IP: z.IP(),
-				MemoryMax: z.MemoryMax, CPUMax: z.CPUMax, PidsMax: z.PidsMax})
+				MemoryMax: z.MemoryMax, CPUMax: z.CPUMax, PidsMax: z.PidsMax, LastOOM: d.lastOOM(z)})
 		}
 		writeJSON(c, apiResponse{OK: true, Names: names, Limits: lims})
+	case "oomlog":
+		z := d.requireZone(c, req.Zone)
+		if z == nil {
+			return
+		}
+		p := filepath.Join(z.LogsDir(), "oom.log")
+		data, _ := os.ReadFile(p)
+		var lines []string
+		for _, l := range strings.Split(string(data), "\n") {
+			if strings.TrimSpace(l) != "" {
+				lines = append(lines, l)
+			}
+		}
+		if req.Lines > 0 && len(lines) > req.Lines {
+			lines = lines[len(lines)-req.Lines:]
+		}
+		writeJSON(c, apiResponse{OK: true, Lines: lines, Zone: z.Name, LastOOM: d.lastOOM(z)})
 	case "limits":
 		if req.Zone == "" {
 			var lims []zoneLimits
 			for _, z := range d.zones.List() {
 				lims = append(lims, zoneLimits{Name: z.Name, ID: z.ID, IP: z.IP(),
-					MemoryMax: z.MemoryMax, CPUMax: z.CPUMax, PidsMax: z.PidsMax})
+					MemoryMax: z.MemoryMax, CPUMax: z.CPUMax, PidsMax: z.PidsMax, LastOOM: d.lastOOM(z)})
 			}
 			writeJSON(c, apiResponse{OK: true, Limits: lims})
 			return
@@ -1009,7 +1046,7 @@ func (d *Daemon) handleClient(c net.Conn) {
 			return
 		}
 		writeJSON(c, apiResponse{OK: true, Limits: []zoneLimits{{Name: z.Name, ID: z.ID, IP: z.IP(),
-			MemoryMax: z.MemoryMax, CPUMax: z.CPUMax, PidsMax: z.PidsMax}}})
+			MemoryMax: z.MemoryMax, CPUMax: z.CPUMax, PidsMax: z.PidsMax, LastOOM: d.lastOOM(z)}}})
 	case "add":
 		z, err := d.addZone(req.Zone)
 		if err != nil {

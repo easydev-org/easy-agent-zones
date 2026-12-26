@@ -48,7 +48,8 @@ func usage() {
   list                        # list registered zones (name, id, ip)
   add <name> [--mem 16g] [--cpu 2] [--pids 512]   # dynamically add a zone by name
   del <name> [--keep-files]   # dynamically delete a zone (processes + netns + veth + files)
-  limits [<name>]             # show soft limits (all zones or one)
+  limits [<name>]             # show soft limits and last OOM event (all zones or one)
+  oomlog <name> [lines]       # show OOM history of a zone (killed processes, time, rss)
   limits <name> --mem 16g --cpu 2 --pids 512      # set soft limits
   start [count]               # create/re-adopt default zones zone001..zoneNNN
   exec <zone> [--cwd DIR] -- <cmd...>
@@ -191,6 +192,42 @@ func ctlClient(args []string) int {
 		for _, l := range r.Limits {
 			fmt.Printf("%-12s id=%-4d ip=%-14s mem=%-8s cpu=%-5g pids=%d\n", l.Name, l.ID, l.IP,
 				fmtBytes(l.MemoryMax), l.CPUMax, l.PidsMax)
+			if l.LastOOM != nil {
+				fmt.Printf("             last OOM: %s kind=%s rss=%s limit=%s", l.LastOOM.Time, l.LastOOM.Kind,
+					fmtBytes(l.LastOOM.RSSBytes), fmtBytes(l.LastOOM.Limit))
+				if l.LastOOM.Exit != 0 {
+					fmt.Printf(" exit=%d", l.LastOOM.Exit)
+				}
+				fmt.Println()
+				for _, v := range l.LastOOM.Victims {
+					fmt.Printf("               killed: %s\n", v)
+				}
+			}
+		}
+	case "oomlog":
+		if len(args) < 2 {
+			usage()
+			return 2
+		}
+		lines := 50
+		if len(args) > 2 {
+			lines, _ = strconv.Atoi(args[2])
+		}
+		r, err := call(apiRequest{Op: "oomlog", Zone: args[1], Lines: lines})
+		if err != nil || !r.OK {
+			fmt.Fprintln(os.Stderr, "ERROR:", errOr(r, err))
+			return 1
+		}
+		if r.LastOOM != nil {
+			b, _ := json.MarshalIndent(r.LastOOM, "", "  ")
+			fmt.Println("last OOM:")
+			fmt.Println(string(b))
+		}
+		if len(r.Lines) == 0 {
+			fmt.Println("(no OOM history)")
+		} else {
+			fmt.Println("oom.log:")
+			fmt.Println(strings.Join(r.Lines, "\n"))
 		}
 	case "del", "rm":
 		if len(args) < 2 {

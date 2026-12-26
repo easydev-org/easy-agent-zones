@@ -2,9 +2,11 @@ package main
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -211,8 +213,13 @@ func (m *limitManager) killZoneOOM(z *Zone, rss int64) {
 
 	msg := fmt.Sprintf("%s OOM: zone %s (id=%d uid=%d) rss=%s > limit=%s, killing all zone processes; runsvdir restart in %s",
 		now.Format(time.RFC3339), z.Name, z.ID, z.UID(), fmtBytes(rss), fmtBytes(z.MemoryMax), backoff)
+	victims := zoneProcs(z.UID())
 	logf("%s", msg)
-	m.appendEvent(z, msg)
+	m.appendEvent(z, fmt.Sprintf("%s victims=%s", msg, formatVictims(victims)))
+	writeLastOOM(z, oomRecord{
+		Time: now.Format(time.RFC3339), Zone: z.Name, ID: z.ID, UID: z.UID(),
+		RSSBytes: rss, Limit: z.MemoryMax, Kind: "service", Victims: victims,
+	})
 	killByUID(z.UID())
 	m.d.mu.Lock()
 	if cmd, ok := m.d.children[z.Name]; ok {
@@ -228,6 +235,66 @@ func (m *limitManager) killZoneOOM(z *Zone, rss int64) {
 			m.d.ensureZoneServices(z)
 		})
 	}
+}
+
+// zoneProcs returns "pid:cmdline" descriptions for every process of a zone uid.
+func zoneProcs(uid int) []string {
+	var out []string
+	entries, _ := os.ReadDir("/proc")
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid <= 1 || procUID(pid) != uid {
+			continue
+		}
+		b, _ := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline"))
+		cmd := strings.TrimSpace(strings.ReplaceAll(string(b), "\x00", " "))
+		if cmd == "" {
+			if c, err := os.ReadFile(filepath.Join("/proc", e.Name(), "comm")); err == nil {
+				cmd = "[" + strings.TrimSpace(string(c)) + "]"
+			}
+		}
+		if len(cmd) > 80 {
+			cmd = cmd[:80] + "..."
+		}
+		out = append(out, fmt.Sprintf("%d:%s", pid, cmd))
+	}
+	sort.Strings(out)
+	return out
+}
+
+func formatVictims(v []string) string {
+	if len(v) == 0 {
+		return "-"
+	}
+	s := strings.Join(v, ", ")
+	if len(s) > 500 {
+		s = s[:500] + "..."
+	}
+	return s
+}
+
+type oomRecord struct {
+	Time     string   `json:"time"`
+	Zone     string   `json:"zone"`
+	ID       int      `json:"id"`
+	UID      int      `json:"uid"`
+	RSSBytes int64    `json:"rss_bytes"`
+	Limit    int64    `json:"limit_bytes"`
+	Kind     string   `json:"kind"` // "exec" or "service"
+	Exit     int      `json:"exit_code,omitempty"`
+	Victims  []string `json:"victims,omitempty"`
+}
+
+func writeLastOOM(z *Zone, rec oomRecord) {
+	b, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(filepath.Join(z.Dir(), "last_oom.json"), b, 0o644)
+	_ = os.Chown(filepath.Join(z.Dir(), "last_oom.json"), z.UID(), z.UID())
 }
 
 func (m *limitManager) appendEvent(z *Zone, msg string) {

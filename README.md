@@ -152,6 +152,19 @@ zonectl limits web        # 单个
 zonectl list              # 名字 / id / ip
 ```
 
+### OOM 之后怎么查看（bash 可见）
+
+被软 OOM 杀掉后，zone 内和宿主侧都能看到记录：
+
+- **zone 内**（重新 `zonectl enter` / `exec <zone>` 后）：
+  - `cat $HOME/logs/oom.log`：每次 OOM 一行，包含时间、zone、id/uid、RSS 与限额、以及**被杀进程列表**（`pid:命令行`）
+  - `cat $HOME/last_oom.json`：最近一次 OOM 的结构化记录（`time` / `zone` / `rss_bytes` / `limit_bytes` / `kind`：`service` 或 `exec` / `exit_code` / `victims`）
+- **宿主 / 运维侧**：
+  - `zonectl oomlog <zone> [lines]`：打印上次 OOM 记录 + 最近日志行
+  - `zonectl limits <zone>`：限额后面附带上次 OOM 摘要与被杀进程
+  - `kubectl -n sandbox logs dev -c dev`：daemon 日志里有 `[zone-daemon] ... OOM: zone ...` 行
+- 注意：被杀的是该 zone uid 的**全部进程**，所以当时正在运行的 shell 也会被杀，退出码为 137（`128+9`）；重新进入 zone 后即可查看上述文件。文件属于该 zone（uid），不会影响其他 zone。
+
 也可以全局设置默认值（`/root/zones/config.env` 或环境变量）：
 `ZONE_MEMORY_MAX=16g`、`ZONE_CPU_MAX=2`、`ZONE_PIDS_MAX=512`。不设置 = 不限；
 已存在的 zone 若未单独设置限制（值为 0），启动时会继承这些默认值。
