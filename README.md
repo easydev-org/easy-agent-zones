@@ -128,48 +128,37 @@ zone 的标识是**名字**（不是编号）。名字规则：小写字母、�
 
 zone 内环境变量：`ZONE_NAME=<name>`、`ZONE_DOMAIN=<domain>`、`ZONE_FQDN=<name>.<domain>`、`HOME=/home/<name>`。
 
-### 资源软限制（内存 / CPU / 进程数）
+### 资源限制（内存 / CPU / 进程数，cgroup v2 真实限制）
 
-非特权 pod 里 `/sys/fs/cgroup` 是只读挂载，无法使用 cgroup v2 的 `memory.max` / `cpu.max`。
-因此在 `zone-daemon` 内实现了**软限制**（不需要额外权限，按 zone 独立 uid 统计，互不影响）：
+每个 zone 对应一个 cgroup v2 子 cgroup：`/sys/fs/cgroup/zones/<name>`，由内核强制执行：
 
-| 限制 | 默认来源 | 实现 | 超限行为 |
-|---|---|---|---|
-| 内存 `ZONE_MEMORY_MAX` | `config.env` / 环境变量，默认不限 | holder 每 100ms 汇总每个 zone uid 的 RSS；`zone-daemon exec` 另用 wait4 `ru_maxrss` 检查峰值 | 效仿内核 OOM killer：**只 SIGKILL 该 zone 中 RSS 最大的那个进程**，500ms 后重新检查，若仍超限再杀下一个最大的，直到 zone 总内存回到限额以内；其它进程（shell、runsv、其它服务）不受影响。事件记录到 `/home/<zone>/logs/oom.log` 与 `last_oom.json`（含 `victim_pid` / `victim_rss_bytes`）；被杀的 `exec` 返回 137 |
-| CPU `ZONE_CPU_MAX` | 默认不限（单位：核，如 `0.5` / `2`） | 每 100ms 采样 zone uid 的 utime+stime，超配额时对 zone 进程 SIGSTOP，按超出量暂停后 SIGCONT | 限制平均 CPU（不是瞬间硬限，暂停最长 2s） |
-| 进程数 `ZONE_PIDS_MAX` | 默认不限 | `zone-exec` 给进程设置 `RLIMIT_NPROC`（按 uid 计数，进程和线程都算，和 cgroup pids.max 语义一致） | **只阻止创建新进程/线程**（fork/clone 返回 `EAGAIN`），不会杀已有进程；已运行的 shell、服务继续工作 |
+| 限制 | cgroup 文件 | 行为 |
+|---|---|---|
+| 内存 `ZONE_MEMORY_MAX`（默认 16g） | `memory.max` | 超过时内核 OOM killer 只杀该 cgroup 内的进程（不影响其他 zone）；`memory.events` 记录 `oom_kill` |
+| CPU `ZONE_CPU_MAX`（默认 4，单位核） | `cpu.max`（`<cores*100000> 100000`） | CFS 带宽硬限，超配额被 throttle |
+| 任务数 `ZONE_PIDS_MAX`（默认 8192，进程+线程） | `pids.max` | 达到上限时该 cgroup 内 fork/clone 返回 `EAGAIN`，不会杀已有进程 |
 
-用法：
+- **动态调整立即生效**（不需要重启 zone）：
+  ```bash
+  zonectl limits web --mem 32g --cpu 8 --pids 4096
+  zonectl add web --mem 16g --cpu 4 --pids 8192
+  zonectl limits web          # 显示限制 + 当前用量/峰值/oom_kill 次数
+  ```
+  修改直接写对应 cgroup 文件，内核立即应用；daemon 重启后按注册表重新写入。
+- **实现方式**：supervisor（parent，pod 的 userns 内）启动时把 `/sys/fs/cgroup` remount rw、
+  把 root cgroup 中的进程迁到 `/sys/fs/cgroup/init`、开启 `+memory +cpu +pids` 并建 `zones/`；
+  holder 在 userns 内无法写 cgroupfs，所以通过 Unix socket `/root/zones/run/cgroup.sock` 请求
+  supervisor 代为创建/调整 cgroup；`__zone-exec` 启动时请求把进程加入该 zone 的 cgroup 后再降权 exec，
+  因此 runsvdir / runsv / 服务 / exec 全部在 zone cgroup 内。
+- **前提**：pod 需要 `SYS_ADMIN`（以及 seccomp/AppArmor unconfined）才能把 `/sys/fs/cgroup`
+  remount 为可写并操作子 cgroup。**当前 `sandbox` 命名空间的 `sandbox-pod-security` 策略禁止
+  `SYS_ADMIN`**，daemon 启动时会检测并禁用 cgroup 限额（`limits` 显示配置值但无 cgroup 生效）；
+  如果允许给 pod 加 `SYS_ADMIN`（或放开策略/由集群委托可写 cgroup 子树），同一二进制会自动启用真实限额。
+- 查看 OOM：
 
-```bash
-# 创建时指定
-zonectl add web --mem 16g --cpu 4 --pids 512
-# 修改（运行中生效）
-zonectl limits web --mem 16g --cpu 2
-# 查看
-zonectl limits            # 全部
-zonectl limits web        # 单个
-zonectl list              # 名字 / id / ip
-```
-
-### OOM 之后怎么查看（bash 可见）
-
-被软 OOM 杀掉后，zone 内和宿主侧都能看到记录：
-
-- **zone 内**（`zonectl enter` / `exec <zone>` 后）：
-  - `cat $HOME/logs/oom.log`：每次 OOM 一行，包含时间、zone、id/uid、RSS 与限额、以及**被杀的进程**（`killing largest process <pid>:<命令行> (rss=...)`）
-  - `cat $HOME/last_oom.json`：最近一次 OOM 的结构化记录（`time` / `zone` / `rss_bytes` / `limit_bytes` / `kind`：`service` 或 `exec` / `exit_code` / `victim_pid` / `victim_rss_bytes` / `victims`）
-- **宿主 / 运维侧**：
-  - `zonectl oomlog <zone> [lines]`：打印上次 OOM 记录 + 最近日志行
-  - `zonectl limits <zone>`：限额后面附带上次 OOM 摘要与被杀进程
-  - `kubectl -n sandbox logs dev -c dev`：daemon 日志里有 `[zone-daemon] ... OOM: zone ...` 行
-- 注意：被杀的是**当时 RSS 最大的那个进程**；如果被杀的是某个 `exec` 本身，该 exec 返回码为 137（`128+9`）。文件属于该 zone（uid），不会影响其他 zone。
-
-也可以全局设置默认值（`/root/zones/config.env` 或环境变量）：
-`ZONE_MEMORY_MAX=16g`、`ZONE_CPU_MAX=2`、`ZONE_PIDS_MAX=512`。不设置 = 不限；
-已存在的 zone 若未单独设置限制（值为 0），启动时会继承这些默认值。
-**说明**：这是软限制——内存每 100ms 采样一次（两次采样间可能短暂超限；`exec` 的短命进程靠 `ru_maxrss` 峰值检查覆盖），RSS 会重复计入共享页；
-被杀的 `exec` 返回码为 137。真正的内核级硬限制仍需 cgroup v2 可写（需要特权或集群侧委托）。
+  - zone 内：`cat $HOME/logs/oom.log`、`cat $HOME/last_oom.json`（`kind=cgroup`，含 `oom_kill_count`、`memory_peak`）
+  - 运维侧：`zonectl oomlog <zone> [lines]`、`zonectl limits <zone>`（附 `current/peak/cpu/pids/oom_kills`）、
+    `kubectl -n sandbox logs dev -c dev`（`[zone-daemon] ... OOM: cgroup zone ...`）
 
 ### zone 域名
 
@@ -233,7 +222,9 @@ zone-daemon restart
 | `go/nft.go` | nftables SNAT + FORWARD 规则（holder 与 pod netns） |
 | `go/dns.go` | 内置 DNS 服务器（仅注册的 `<name>.<domain>` / `<name>` → 网关；私有域未注册 NXDOMAIN） |
 | `go/proxy.go` | 内置两个 HTTP 反向代理（pod 前置 + 网关；按名字查注册表路由，拒绝 IP Host） |
-| `go/limits.go` | 软限制：RSS 监控 + 整 zone OOM、CPU SIGSTOP/SIGCONT 节流、大小解析 |
+| `go/cgroup.go` | cgroup v2 初始化、per-zone cgroup 创建/限额（memory.max/cpu.max/pids.max）/统计/OOM 观察 |
+| `go/cgsock.go` | holder ↔ supervisor 的 cgroup RPC（Unix socket） |
+| `go/limits.go` | 大小解析/格式化、OOM 事件记录 |
 | `go/client.go` | `zonectl` 客户端 + PTY enter + restart |
 | `go/go.mod` / `go/go.sum` | 依赖：netlink / netns / miekg/dns / nftables / creack/pty / x/sys |
 | `files/entrypoint.sh` | 容器入口：同步种子、修 `/etc/nix/nix.conf`、建 `/lib64` loader、exec runsvdir |

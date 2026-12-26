@@ -4,6 +4,10 @@
 # 需要：PVC dev-nix（workspace-local）、ConfigMap dev-nix-scripts（seed.sh）
 # 首次：seed-nix initContainer 把镜像 /nix 拷到 PVC；entrypoint 把镜像内的 zone-daemon
 # 同步到 /root/zones/bin 并补齐 /etc/service（keepalive / nix-daemon / zone-network）。
+# 注意：cgroup v2 真实限额需要 SYS_ADMIN（把 /sys/fs/cgroup 重新挂载为可写并创建
+# per-zone 子 cgroup），当前 sandbox 命名空间的 sandbox-pod-security 策略禁止 SYS_ADMIN，
+# 因此在该命名空间内会用不了真实限额（daemon 会检测到并禁用）；在没有该策略的环境
+# （或策略允许 SYS_ADMIN 时）自动启用。
 # zone-daemon 内置 DNS / 两个 HTTP 代理 / 网络隔离；私有域名后缀与代理地址通过 PVC 上的
 # /root/zones/config.env（ZONE_SANDBOX_DOMAINS、ZONE_PROXY、ZONE_OPENCODE_UPSTREAM）注入。
 apiVersion: v1
@@ -17,13 +21,6 @@ spec:
   runtimeClassName: nvidia
   restartPolicy: Always
   nodeName: iv-yebxendp8gwh2yokqhjs
-  # cgroup v2 真实限额：需要 SYS_ADMIN 把 /sys/fs/cgroup 重新挂载为可写并创建
-  # per-zone 子 cgroup；seccomp/AppArmor 需要 unconfined，否则 mount 被拒。
-  securityContext:
-    seccompProfile:
-      type: Unconfined
-    appArmorProfile:
-      type: Unconfined
   initContainers:
   - name: seed-nix
     image: ghcr.io/easydev-org/easy-agent-zones:latest
@@ -66,7 +63,7 @@ spec:
         nvidia.com/gpu: "4"
     securityContext:
       capabilities:
-        add: [NET_ADMIN, NET_RAW, SYS_ADMIN]
+        add: [NET_ADMIN, NET_RAW]
     volumeMounts:
     - name: nix
       mountPath: /nix
