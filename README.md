@@ -238,3 +238,23 @@ zone-daemon restart
 | `files/service/*/run` | runit 服务：keepalive / nix-daemon / zone-network |
 | `Containerfile` | 构建镜像（nixos/nix + runit + 编译出的 zone-daemon） |
 | `deploy/sandbox-dev.yaml` | k8s 部署参考 |
+
+
+## opencode 集成（zone socket API）
+
+`zone-daemon` 的控制 socket `/root/zones/run/zone.sock`（0600 + `SO_PEERCRED`，仅 root）除原有
+`ping / status / list / add / del / limits / exec / enter / svc_*` 外，还提供 opencode zone provider
+所需的接口（每条请求一行 JSON，响应一行 JSON；`spawn` 为 NDJSON 流）：
+
+| op | 请求 | 说明 |
+|---|---|---|
+| `zone_info` | `{op:"zone_info",zone}` | 返回 zone 的 `id/ip/home/memory_max/cpu_max/pids_max`；不存在返回 `ok:false` |
+| `fs` | `{op:"fs",fs_op:"read|write|append|stat|list|remove|move|mkdir|realpath",zone,path,...}` | 通过 `__fshelper` 在 zone 内（uid + Landlock）执行；路径必须位于 `/home/<zone>` 内；`data` 为 base64；读支持 `range/offset/length`；错误带 `err_code`（notfound/wrongkind/failed） |
+| `spawn` | `{op:"spawn",zone,cwd,cmd:[...],env?}` | 流式执行：服务端先回 `{"event":"started","pid":N}`，随后 `stdout/stderr`（base64 `data`）、`exit`（`code`/`signal`）或 `error`；客户端可发 `{"op":"stdin","data":...}`、`{"op":"stdin_eof"}`、`{"op":"signal","sig":"SIGTERM"}`；连接断开时服务端终止进程组 |
+| `spawn_to_file` | `{op:"spawn_to_file",zone,cwd,cmd:[...],output_file,env?}` | 在 zone 内执行命令并把合并输出重定向到 zone home 内的文件（`output_file` 必须在 `/home/<zone>` 内），返回 `spawn_id/pid` |
+| `wait` | `{op:"wait",spawn_id}` | 等待并返回 `code`/`rc`/`signal_out`/`output_error` |
+| `signal` | `{op:"signal",spawn_id,signal}` | 向进程组发送信号（TERM/KILL/INT/HUP/…） |
+
+- `cwd` 必须位于 `/home/<zone>` 内且存在；`env` 仅接受白名单变量（`LANG/LC_*/TZ/TERM/COLORTERM/NO_COLOR/HTTP(S)_PROXY/GIT_*` 等），`HOME/PATH/TMPDIR/NIX_REMOTE/ZONE_*` 始终由 zone 决定，不会继承 daemon(root) 的环境。
+- zone 的 `PATH` 为 `$HOME/.nix-profile/bin:$HOME/bin:/nix/var/nix/profiles/zones/bin:/nix/var/nix/profiles/default/bin:...`；镜像已把 `ripgrep` 装入共享的 zones profile（`/nix/store` 共享只读），所以 zone 内 `rg` 可直接用于 opencode 的 grep/glob/fs.find。
+- 内网控制面 socket 只能由 root 连接；opencode server 以 root 运行是预期路径。
