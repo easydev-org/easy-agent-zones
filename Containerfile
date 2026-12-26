@@ -24,7 +24,8 @@
 #
 # 构建：
 #   podman build -t easy-agent-zones:latest -f Containerfile .
-#   （或 buildah / kaniko；如构建环境需要 HTTP 代理，用 --build-arg http_proxy=... 传入）
+#   CI 上由 GitHub Actions（.github/workflows/image.yml）自动构建并推送到
+#   ghcr.io/easydev-org/easy-agent-zones:latest
 #
 # 运行要求（见 deploy/sandbox-dev.yaml）：
 #   - capabilities: NET_ADMIN, NET_RAW
@@ -33,13 +34,7 @@
 
 FROM nixos/nix:latest
 
-ARG http_proxy=
-ARG https_proxy=
-ARG no_proxy=localhost,127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.svc,.svc.cluster.local
-ENV http_proxy=${http_proxy} \
-    https_proxy=${https_proxy} \
-    no_proxy=${no_proxy} \
-    NIX_CONFIG="experimental-features = nix-command flakes"
+ENV NIX_CONFIG="experimental-features = nix-command flakes"
 
 # nix 用户配置：USTC 镜像 + nixpkgs 26.11 稳定版
 RUN mkdir -p /root/.config/nix && \
@@ -69,9 +64,6 @@ RUN set -e; \
 COPY files/service/ /opt/zones/service/
 COPY files/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /opt/zones/service/*/run /usr/local/bin/entrypoint.sh
-
-# 构建期代理去掉（运行期按需在 shell 里 export）
-ENV http_proxy= https_proxy=
 
 WORKDIR /root
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
