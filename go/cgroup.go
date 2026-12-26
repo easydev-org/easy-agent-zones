@@ -48,19 +48,28 @@ func cgroupSetup() bool {
 		logf("cgroup: %s is not cgroup2 (%v), real limits disabled", cgroupRoot, err)
 		return false
 	}
-	// Remount read-write. Some runtimes mount it ro for non-privileged pods.
-	if err := remountCgroupRW(); err != nil {
-		// Maybe it is already rw: try a probe.
-		if e2 := os.MkdirAll(cgPath("init"), 0o755); e2 != nil {
-			logf("cgroup: remount rw failed: %v (probe: %v), real limits disabled", err, e2)
+	// Some runtimes already mount /sys/fs/cgroup rw (e.g. when SYS_ADMIN is
+	// present); others mount it ro. Probe by creating /init, remounting once
+	// if needed.
+	if err := os.MkdirAll(cgPath("init"), 0o755); err != nil {
+		if err2 := remountCgroupRW(); err2 != nil {
+			logf("cgroup: mkdir init failed (%v) and remount rw failed (%v), real limits disabled", err, err2)
+			return false
+		}
+		if err := os.MkdirAll(cgPath("init"), 0o755); err != nil {
+			logf("cgroup: mkdir init after remount: %v", err)
 			return false
 		}
 	}
 	// Move all processes in the root cgroup to /init so controllers can be
-	// enabled on the root. The current process and all threads must move too;
-	// cgroup.procs is per-process, so move every pid.
+	// enabled on the root.
 	if err := migrateRootProcs(); err != nil {
 		logf("cgroup: migrate root procs: %v", err)
+		return false
+	}
+	if left := readFileTrim(cgPath("cgroup.procs")); left != "" {
+		logf("cgroup: root still has procs [%s], retrying", left)
+		_ = migrateRootProcs()
 	}
 	if err := writeFile(cgPath("cgroup.subtree_control"), "+memory +cpu +pids"); err != nil {
 		logf("cgroup: enable root controllers: %v", err)
@@ -114,8 +123,9 @@ func migrateRootProcs() error {
 		// writes by moving each pid; for multi-threaded Go we also need to
 		// move each tid through cgroup.threads? cgroup.procs moves the whole
 		// thread group, so one write is enough).
-		_ = writeFile(cgPath("init", "cgroup.procs"), strconv.Itoa(pid))
-		_ = pid
+		if err := writeFile(cgPath("init", "cgroup.procs"), strconv.Itoa(pid)); err != nil {
+			logf("cgroup: move pid %d to init: %v", pid, err)
+		}
 	}
 	_ = self
 	// Move any threads of this process that might still be in the root.
