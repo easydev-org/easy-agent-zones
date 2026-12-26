@@ -1,15 +1,14 @@
 # easy-agent-zones
 
 在**单个 sandbox pod** 内提供 100 个互相隔离的「zone」（`/home/zone001` … `/home/zone100`），
+所有基础设施由一个 Go 二进制 **`zone-daemon`** 提供（all-in-one，不依赖 Python / dnsmasq / Caddy / iptables 二进制）。
+
 每个 zone 拥有：
 
 - **独立文件边界**：只能写自己的 `/home/zoneNNN`，可读其他 zone（只读）；由 **Landlock** + uid 强制
 - **独立网络**：独立 netns（127.0.0.1 只访问自己、端口互不冲突），**不能直连其他 zone IP**，
   只能通过 `*.zonelocal` 域名经网关（10.200.0.1:80）访问
-- **常驻服务**：每个 zone 一个 `runsvdir -P /home/zoneNNN/service`，进程退出自动重启
 - **独立 nix profile**：`nix profile add` 装到各自 `$HOME`，`/nix/store` 共享只读
-- **基础镜像只装 zone 基础设施所需**（runit / python3 / util-linux / iproute2 / iptables / dnsmasq / caddy），
-  开发工具（qemu、gcc、git 等）由 zone 内用户按需 `nix profile add`
 - **常驻服务**：每个 zone 一个 `runsvdir -P /home/zoneNNN/service`，进程退出自动重启
 
 ## 架构
@@ -18,12 +17,21 @@
 runsvdir (PID 1)
 ├── keepalive            sleep infinity
 ├── nix-daemon           nix-daemon --daemon
-├── sandbox-caddy        按 Host 把 *.sandbox.<domain> 转发到网关 10.200.0.1:80
-└── zone-network         zone-holder.sh → userns+netns holder → zone-daemon.py
-                            ├── br0 10.200.0.1/16 + gateway caddy (:80)
-                            ├── 100 × netns keeper (unshare -n) + veth eN 10.200.N.2/16
-                            ├── dnsmasq 10.200.0.1:53 (*.zonelocal → 10.200.0.1)
-                            └── 每 zone 一个 runsvdir（仅当 service/ 下有服务）
+└── zone-network         zone-daemon up 100
+      ├── parent（pod netns）
+      │     ├── 建 up-pod/up-holder veth，把 up-holder 移入 holder netns
+      │     ├── nftables SNAT + FORWARD（10.200/16, 10.201/16）
+      │     ├── 路由 10.200.0.0/16 via 10.201.0.2
+      │     ├── HTTP :80（原 pod caddy：*.sandbox.* → 网关，Host 重写为 *.zonelocal；opencode.* → 127.0.0.1:4096）
+      │     └── /etc/resolv.conf → 10.200.0.1
+      └── holder（用自己 re-exec 进 userns + netns）
+            ├── br0 10.200.0.1/16、uplink up-holder 10.201.0.2/16 + 默认路由
+            ├── 100 × netns（fd 持有，**没有 keeper 进程**）+ veth eN 10.200.N.2/16
+            ├── bridge port isolation（vN isolated on）：zone 之间 L2 不通，到网关仍通
+            ├── DNS :53（*.zonelocal → 10.200.0.1；其他转发 172.18.0.10）
+            ├── 网关 HTTP 10.200.0.1:80（<port>--zoneNNN.zonelocal → 10.200.N.2:<port>）
+            ├── 每 zone runsvdir（仅当 service/ 下有服务）
+            └── Unix socket /root/zones/run/zone.sock（JSON API）
 ```
 
 ### 网络访问规则
@@ -33,51 +41,85 @@ runsvdir (PID 1)
 | `127.0.0.1:<port>` | 自己 zone 的服务（loopback 独立） |
 | `10.200.0.1:53` | 网关 DNS（`zoneNNN.zonelocal` → `10.200.0.1`） |
 | `10.200.0.1:80` + `Host: 8080--zone002.zonelocal` | 经网关访问 zone-002 的 8080 |
-| 直连 `10.200.2.2:8080`（其他 zone IP） | ❌ 被 iptables REJECT |
-| 访问 `172.18.x.x` / 外网 | 经 uplink + NAT 出网 |
+| 直连 `10.200.2.2:8080`（其他 zone IP） | ❌ bridge port isolation 阻断 |
+| 访问 `172.18.x.x` / 外网 | 经 uplink + SNAT 出网 |
+
+## zone-daemon（Go，all-in-one）
+
+单个静态二进制，按子命令/环境工作：
+
+| 入口 | 说明 |
+|---|---|
+| `zone-daemon up [count]` | runit 服务入口（原 `zone-holder.sh`）：parent 进程，管理 holder 生命周期 |
+| `zone-daemon __holder N` | 内部：holder 进程（userns+netns），建网络/DNS/网关/zone |
+| `zone-daemon __zone-exec ...` | 内部：进入 zone netns → 降权 → ambient CAP_NET_BIND_SERVICE → Landlock → exec |
+| `zone-daemon __mknetns` | 内部：在 CLONE_NEWNET 中把 netns fd 发回 holder 后退出（无 keeper） |
+| `zone-daemon <ctl...>` | 客户端（原 `zonectl`）：ping / status / add / start / exec / enter / svc / restart |
+| `zone-daemon restart` | 杀掉 holder，由 runit 自动重启并清理旧 zone 进程 |
+
+### 相对旧实现（Python + shell + C + dnsmasq + caddy + iptables）的变化
+
+- **进程数**：每个 zone 不再有 `unshare -n sleep infinity` keeper 进程（原来 ~200 个进程 → 0），
+  网络命名空间由 holder 持有的 fd 保持存活。
+- **隔离**：用 bridge port isolation 替代 zone 内 iptables 规则（零每 zone 规则）。
+- **SNAT**：用 `github.com/google/nftables` 通过 netlink 写入，不再需要 iptables 二进制。
+- **DNS**：内置 UDP/TCP DNS 服务器（`miekg/dns`），不再需要 dnsmasq。
+- **HTTP**：内置两个 `httputil.ReverseProxy`（pod 前置 :80 + 网关 10.200.0.1:80），不再需要 caddy。
+- **exec**：原 C 程序 `zone-exec` 合并为同一二进制的内部子命令，不再需要 gcc 构建期编译 C。
+- **服务**：仍使用 runit（每 zone 一个 runsvdir，由 holder 在 zone 内 exec），不重写 supervisor。
+- **nix-daemon**：保留（Nix 协议需要），PID 1 仍为 runit。
 
 ## 构建
 
 ```bash
 podman build -t easy-agent-zones:latest -f Containerfile .
-# 或
-buildah bud -t easy-agent-zones:latest -f Containerfile .
+# 或 buildah / kaniko
 # 构建期代理可覆盖：
 podman build --build-arg http_proxy=http://proxy.example:7890 \
              --build-arg https_proxy=http://proxy.example:7890 \
              -t easy-agent-zones:latest -f Containerfile .
 ```
 
+镜像内运行期只装 `runit`；`go` 仅在构建期用 `nix shell nixpkgs#go` 编译 `zone-daemon`。
+
 ## 运行（k8s）
 
 见 `deploy/sandbox-dev.yaml`：一个 PVC（subPath 挂 `/nix`、`/root`、`/etc/service`、`/home`）+ 一个 pod。
-首次启动时 `seed-nix` initContainer 把镜像里的 `/nix` 拷到 PVC（否则 `entrypoint.sh` 会在 PVC 空时补 `/root/zones` 等种子）。
+首次启动时 `seed-nix` initContainer 把镜像里的 `/nix` 拷到 PVC；`entrypoint.sh` 每次启动把镜像内的
+`/root/zones/bin/zone-daemon` 种子同步到 PVC，并补齐 `/etc/service`（keepalive / nix-daemon / zone-network）。
 
 要点：
-- `capabilities: add [NET_ADMIN, NET_RAW]`（建 bridge/veth/iptables）
+- `capabilities: add [NET_ADMIN, NET_RAW]`（建 bridge/veth、写 nftables）
 - 可选 `runtimeClassName: nvidia`、`squat.ai/kvm`、`squat.ai/tun`
-- 域名入口：
-  - `infra/caddy`：`*.sandbox.example.com` → `dev.sandbox.svc.cluster.local:80`（Host 保留）
-  - `infra/wg-edge`：`*.sandbox.example.org` → `dev.sandbox.svc.cluster.local:80`
-  - pod 内 `sandbox-caddy`：`<port>--zoneNNN.sandbox.<...>` → 网关 `10.200.0.1:80`，Host 重写为 `<port>--zoneNNN.zonelocal`
+- 域名入口：外部网关把 `*.<zone>.sandbox.<你的域名>` 转发到本 pod 的 :80 即可；
+  pod 内 `zone-daemon` 把 `<port>--zoneNNN.sandbox.<域名>` / `zoneNNN.sandbox.<域名>` 重写为
+  `<port>--zoneNNN.zonelocal` / `zoneNNN.zonelocal` 并转发到网关 `10.200.0.1:80`。
+- **环境相关配置不写死在仓库里**，通过 PVC 上的 `/root/zones/config.env`（或环境变量）注入：
+  ```sh
+  # /root/zones/config.env
+  ZONE_SANDBOX_DOMAINS=example.com,example.org   # 允许的 sandbox 公网域名后缀
+  ZONE_PROXY=http://proxy.example:7890           # 可选：zone/nix 使用的 HTTP 代理
+  ZONE_OPENCODE_UPSTREAM=127.0.0.1:4096          # opencode.sandbox.<域名> 的后端
+  ```
+  未配置 `ZONE_SANDBOX_DOMAINS` 时默认只识别 `*.sandbox.local` 这类占位域名。
 
 ## 使用
 
 ```bash
-# 状态
+# 状态（/root/zones/bin/zonectl 是 zone-daemon 的软链）
 zonectl status
 # 进入 zone（PTY 交互 shell，cwd=/home/zone001，uid=1，独立 netns，Landlock 生效）
 zonectl enter 1
 # 非交互执行
-zonectl exec 1 -- bash -lc 'ls /home; cat /home/zone002/.bashrc'
+zonectl exec 1 -- sh -c 'ls /home; cat /home/zone002/.bashrc'
 # 常驻服务
-zonectl svc add 2 web -- python3 /home/zone002/srv.py
+zonectl svc add 2 web -- python3 -m http.server 80
 zonectl svc ls 2
 zonectl svc logs 2 web
 zonectl svc restart|stop|start|enable|disable 2 web
 zonectl svc del 2 web
-# 重启 zone 网络（清理 + 重建）
-/root/zones/bin/clean-restart.py
+# 重启 zone 网络（清理由 supervisor 自动完成）
+zone-daemon restart
 ```
 
 ### 目录布局（PVC）
@@ -91,28 +133,24 @@ zonectl svc del 2 web
 └── .nix-profile -> .local/state/nix/profiles/profile
 
 /root/zones/
-├── bin/                  zone-daemon.py zone-holder.sh zonectl zone-exec clean-restart.py
-├── caddy/                Caddyfile（pod 内） gateway.Caddyfile（网关）
-├── run/                  pid / sock / log
-└── dns/                  dnsmasq.conf
+├── bin/zone-daemon       单一二进制（软链 zonectl / clean-restart）
+└── run/                  holder.pid / zone.sock / holder.log
 ```
 
-## 文件说明
+## 源码结构
 
 | 文件 | 作用 |
 |---|---|
-| `files/zone-exec.c` | C 工具：进入 zone netns → 降权 uid → 保留 `CAP_NET_BIND_SERVICE`（ambient）→ Landlock（读全放行，写只允许 zone 目录）→ chdir → exec |
-| `files/zone-daemon.py` | 运行在 holder userns+netns：建 br0/uplink/100 netns/dnsmasq/gateway caddy，Unix socket 提供 exec/enter/svc_* 命令 |
-| `files/zone-holder.sh` | runit 服务入口：起 userns+netns holder，建 uplink veth 并移入，配 pod SNAT，把 `/etc/resolv.conf` 指向网关 |
-| `files/zonectl` | 客户端：ping/status/add/exec/enter/svc |
-| `files/caddy/Caddyfile` | pod 内 caddy：`*.sandbox.<domain>` → 网关（Host 重写为 `*.zonelocal`），`opencode.*` → 127.0.0.1:4096 |
-| `files/caddy/gateway.Caddyfile` | 网关 caddy（10.200.0.1:80）：`<port>--zoneNNN.zonelocal` → `10.200.N.2:<port>` |
-| `files/clean-restart.py` | 精确清理 zone 进程（按 argv）并重启 zone-network |
-
-## 说明 / 已知限制
-
-- 100 个 zone 的 netns keeper 常驻（每个 `unshare -n` + `sleep infinity`，约 2 个进程/zone）
-- 每个有服务的 zone 额外一个 `runsvdir` + 每服务一个 `runsv`
-- zone 内 `/tmp` 不可写（Landlock），必须用 `$HOME/tmp`（已设 `TMPDIR`）
-- 网关只能通过域名访问（`*.zonelocal`）；zone 之间不能直连 IP
-- 需要容器有 `NET_ADMIN`/`NET_RAW` 能力（无 SYS_ADMIN 也可以，Landlock 不需要特权）
+| `go/main.go` | 入口、parent 进程（holder 启动、uplink veth、SNAT、pod :80 代理、resolv.conf） |
+| `go/daemon.go` | holder 进程：br0/veth/netns 管理、zone 目录、服务、Unix socket API、DNS/网关启动 |
+| `go/netns.go` | 无 keeper 的 netns 创建（`__mknetns` + SCM_RIGHTS fd 回传） |
+| `go/exec.go` | `__zone-exec`：setns → setuid/gid → ambient CAP_NET_BIND_SERVICE → Landlock → exec |
+| `go/nft.go` | nftables SNAT + FORWARD 规则（holder 与 pod netns） |
+| `go/dns.go` | 内置 DNS 服务器（`*.zonelocal` → 网关，其他转发上游） |
+| `go/proxy.go` | 内置两个 HTTP 反向代理（pod 前置 + 网关） |
+| `go/client.go` | `zonectl` 客户端 + PTY enter + restart |
+| `go/go.mod` / `go/go.sum` | 依赖：netlink / netns / miekg/dns / nftables / creack/pty / x/sys |
+| `files/entrypoint.sh` | 容器入口：同步种子、修 `/etc/nix/nix.conf`、建 `/lib64` loader、exec runsvdir |
+| `files/service/*/run` | runit 服务：keepalive / nix-daemon / zone-network |
+| `Containerfile` | 构建镜像（nixos/nix + runit + 编译出的 zone-daemon） |
+| `deploy/sandbox-dev.yaml` | k8s 部署参考 |

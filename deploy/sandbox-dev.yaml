@@ -1,6 +1,7 @@
 # easy-agent-zones 部署参考（sandbox/dev）
 # 需要：PVC dev-nix（workspace-local）、ConfigMap dev-nix-scripts（seed.sh/bootstrap.sh）
-# 首次：seed-nix initContainer 把镜像 /nix 拷到 PVC；entrypoint 把 /opt/zones 种子同步到 /root/zones 和 /etc/service
+# 首次：seed-nix initContainer 把镜像 /nix 拷到 PVC；entrypoint 把镜像内的 zone-daemon 同步到 /root/zones/bin
+# 并补齐 /etc/service（keepalive / nix-daemon / zone-network）；zone-daemon 内置 DNS / 两个 HTTP 代理 / 网络隔离
 apiVersion: v1
 kind: Pod
 metadata:
@@ -33,7 +34,7 @@ spec:
     - name: HOME
       value: /root
     - name: PATH
-      value: /root/bin:/root/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/nix/var/nix/profiles/default/sbin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+      value: /root/bin:/root/.nix-profile/bin:/nix/var/nix/profiles/zones/bin:/nix/var/nix/profiles/default/bin:/nix/var/nix/profiles/default/sbin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     - name: LD_LIBRARY_PATH
       value: /usr/lib/x86_64-linux-gnu
     - name: NIX_SSL_CERT_FILE

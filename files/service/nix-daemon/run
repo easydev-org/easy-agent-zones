@@ -1,8 +1,14 @@
 #!/bin/sh
 export PATH=/nix/var/nix/profiles/zones/bin:/nix/var/nix/profiles/default/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-export http_proxy=http://proxy.example:7890
-export https_proxy=http://proxy.example:7890
-export no_proxy=localhost,127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.svc,.svc.cluster.local
+# 可选：部署配置（如 ZONE_PROXY / http_proxy），不随镜像提交
+if [ -f /root/zones/config.env ]; then
+  set -a
+  . /root/zones/config.env
+  set +a
+fi
+[ -n "$ZONE_PROXY" ] && { export http_proxy="$ZONE_PROXY" https_proxy="$ZONE_PROXY"; }
+[ -z "$https_proxy" ] && [ -n "$http_proxy" ] && export https_proxy="$http_proxy"
+export no_proxy="${no_proxy:-localhost,127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.svc,.svc.cluster.local}"
 mkdir -p /etc/nix
 if [ -L /etc/nix/nix.conf ] || [ ! -f /etc/nix/nix.conf ]; then
   rm -f /etc/nix/nix.conf
