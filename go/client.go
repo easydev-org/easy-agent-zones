@@ -192,6 +192,10 @@ func ctlClient(args []string) int {
 		for _, l := range r.Limits {
 			fmt.Printf("%-12s id=%-4d ip=%-14s mem=%-8s cpu=%-5g pids=%d\n", l.Name, l.ID, l.IP,
 				fmtBytes(l.MemoryMax), l.CPUMax, l.PidsMax)
+			if l.Stats != nil {
+				fmt.Printf("             current: mem=%s peak=%s cpu=%s pids=%d oom_kills=%d\n",
+					fmtBytes(l.Stats.MemoryCurrent), fmtBytes(l.Stats.MemoryPeak), fmtCPUTime(l.Stats.CPUUsageUsec), l.Stats.PidsCurrent, l.Stats.OOMKills)
+			}
 			if l.LastOOM != nil {
 				fmt.Printf("             last OOM: %s kind=%s rss=%s limit=%s", l.LastOOM.Time, l.LastOOM.Kind,
 					fmtBytes(l.LastOOM.RSSBytes), fmtBytes(l.LastOOM.Limit))
@@ -526,4 +530,8 @@ func cmdRestart() int {
 
 func procAlive(pid int) bool {
 	return syscall.Kill(pid, 0) == nil
+}
+
+func fmtCPUTime(usec int64) string {
+	return fmt.Sprintf("%.2fs", float64(usec)/1e6)
 }

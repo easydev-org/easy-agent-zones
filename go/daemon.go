@@ -306,6 +306,10 @@ func (r *zoneRegistry) load() {
 
 // ---------- daemon ----------
 
+// cgEnabled is true when the holder could reach the supervisor's cgroup service
+// and cgroup v2 limits are active.
+var cgEnabled bool
+
 // Daemon is the holder-side state.
 type Daemon struct {
 	exe      string
@@ -500,6 +504,9 @@ func (d *Daemon) deleteZone(name string, keepFiles bool) error {
 	if z == nil {
 		return fmt.Errorf("zone %q not found", name)
 	}
+	if cgEnabled {
+		cgRemove(z.Name)
+	}
 	killByUID(uidMapBase + z.UID() - 1)
 	d.mu.Lock()
 	if cmd, ok := d.children[name]; ok {
@@ -608,8 +615,8 @@ func (d *Daemon) zoneCmd(z *Zone, cwd string, argv []string) (*exec.Cmd, error) 
 	args := []string{"__zone-exec", "--zone", z.Dir(), "--cwd", cwd,
 		"--uid", strconv.Itoa(z.UID()), "--gid", strconv.Itoa(z.UID()),
 		"--netfd", "3"}
-	if z.PidsMax > 0 {
-		args = append(args, "--nproc", strconv.FormatInt(z.PidsMax, 10))
+	if cgEnabled {
+		args = append(args, "--cgroup", z.Name)
 	}
 	args = append(args, "--")
 	args = append(args, argv...)
@@ -643,27 +650,6 @@ func (d *Daemon) execInZone(z *Zone, cwd string, argv []string, timeout time.Dur
 	go func() { done <- cmd.Wait() }()
 	select {
 	case err := <-done:
-		peak := int64(0)
-		if cmd.ProcessState != nil {
-			if ru, ok := cmd.ProcessState.SysUsage().(*syscall.Rusage); ok {
-				peak = ru.Maxrss * 1024 // Maxrss is in KiB on Linux
-			}
-		}
-		if z.MemoryMax > 0 && peak > z.MemoryMax {
-			msg := fmt.Sprintf("%s OOM: zone %s (id=%d uid=%d) exec peak rss=%s > limit=%s",
-				time.Now().Format(time.RFC3339), z.Name, z.ID, z.UID(), fmtBytes(peak), fmtBytes(z.MemoryMax))
-			logf("%s", msg)
-			if f, e := os.OpenFile(filepath.Join(z.LogsDir(), "oom.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); e == nil {
-				_, _ = f.WriteString(msg + "\n")
-				_ = f.Close()
-			}
-			writeLastOOM(z, oomRecord{
-				Time: time.Now().Format(time.RFC3339), Zone: z.Name, ID: z.ID, UID: z.UID(),
-				RSSBytes: peak, Limit: z.MemoryMax, Kind: "exec", Exit: 137,
-				Victims: []string{fmt.Sprintf("exec:%s", strings.Join(argv, " "))},
-			})
-			return 137, nil
-		}
 		if err != nil {
 			if ee, ok := err.(*exec.ExitError); ok {
 				if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
@@ -815,6 +801,11 @@ func (d *Daemon) addZone(name string) (*Zone, error) {
 	if err := createZoneDir(z); err != nil {
 		return nil, err
 	}
+	if cgEnabled {
+		if err := cgEnsure(z.Name, z.MemoryMax, z.CPUMax, z.PidsMax); err != nil {
+			logf("WARN: zone %s: cgroup ensure: %v", z.Name, err)
+		}
+	}
 	if os.Getenv("ZONE_NO_SVC") == "" {
 		d.ensureZoneServices(z)
 	}
@@ -904,13 +895,21 @@ type apiResponse struct {
 }
 
 type zoneLimits struct {
-	Name      string     `json:"name"`
-	ID        int        `json:"id"`
-	IP        string     `json:"ip"`
-	MemoryMax int64      `json:"memory_max"`
-	CPUMax    float64    `json:"cpu_max"`
-	PidsMax   int64      `json:"pids_max"`
-	LastOOM   *oomRecord `json:"last_oom,omitempty"`
+	Name      string       `json:"name"`
+	ID        int          `json:"id"`
+	IP        string       `json:"ip"`
+	MemoryMax int64        `json:"memory_max"`
+	CPUMax    float64      `json:"cpu_max"`
+	PidsMax   int64        `json:"pids_max"`
+	LastOOM   *oomRecord   `json:"last_oom,omitempty"`
+	Stats     *cgroupStats `json:"stats,omitempty"`
+}
+
+func (d *Daemon) zoneStats(z *Zone) *cgroupStats {
+	if !cgEnabled {
+		return nil
+	}
+	return cgStats(z.Name)
 }
 
 func (d *Daemon) lastOOM(z *Zone) *oomRecord {
@@ -997,7 +996,7 @@ func (d *Daemon) handleClient(c net.Conn) {
 		for _, z := range d.zones.List() {
 			names = append(names, fmt.Sprintf("%s\t%d\t%s", z.Name, z.ID, z.IP()))
 			lims = append(lims, zoneLimits{Name: z.Name, ID: z.ID, IP: z.IP(),
-				MemoryMax: z.MemoryMax, CPUMax: z.CPUMax, PidsMax: z.PidsMax, LastOOM: d.lastOOM(z)})
+				MemoryMax: z.MemoryMax, CPUMax: z.CPUMax, PidsMax: z.PidsMax, LastOOM: d.lastOOM(z), Stats: d.zoneStats(z)})
 		}
 		writeJSON(c, apiResponse{OK: true, Names: names, Limits: lims})
 	case "oomlog":
@@ -1022,7 +1021,7 @@ func (d *Daemon) handleClient(c net.Conn) {
 			var lims []zoneLimits
 			for _, z := range d.zones.List() {
 				lims = append(lims, zoneLimits{Name: z.Name, ID: z.ID, IP: z.IP(),
-					MemoryMax: z.MemoryMax, CPUMax: z.CPUMax, PidsMax: z.PidsMax, LastOOM: d.lastOOM(z)})
+					MemoryMax: z.MemoryMax, CPUMax: z.CPUMax, PidsMax: z.PidsMax, LastOOM: d.lastOOM(z), Stats: d.zoneStats(z)})
 			}
 			writeJSON(c, apiResponse{OK: true, Limits: lims})
 			return
@@ -1045,8 +1044,14 @@ func (d *Daemon) handleClient(c net.Conn) {
 			writeJSON(c, apiResponse{OK: false, Error: err.Error()})
 			return
 		}
+		if cgEnabled {
+			if err := cgApply(z.Name, mem, cpu, pids); err != nil {
+				writeJSON(c, apiResponse{OK: false, Error: "cgroup apply: " + err.Error()})
+				return
+			}
+		}
 		writeJSON(c, apiResponse{OK: true, Limits: []zoneLimits{{Name: z.Name, ID: z.ID, IP: z.IP(),
-			MemoryMax: z.MemoryMax, CPUMax: z.CPUMax, PidsMax: z.PidsMax, LastOOM: d.lastOOM(z)}}})
+			MemoryMax: z.MemoryMax, CPUMax: z.CPUMax, PidsMax: z.PidsMax, LastOOM: d.lastOOM(z), Stats: d.zoneStats(z)}}})
 	case "add":
 		z, err := d.addZone(req.Zone)
 		if err != nil {
@@ -1065,6 +1070,12 @@ func (d *Daemon) handleClient(c net.Conn) {
 		}
 		if req.HasMem || req.HasCPU || req.HasPids {
 			_ = d.zones.SetLimits(z.Name, mem, cpu, pids)
+			if cgEnabled {
+				if err := cgApply(z.Name, mem, cpu, pids); err != nil {
+					writeJSON(c, apiResponse{OK: false, Error: "cgroup apply: " + err.Error()})
+					return
+				}
+			}
 		}
 		writeJSON(c, apiResponse{OK: true, Count: z.ID, IP: z.IP()})
 	case "del":
@@ -1374,9 +1385,12 @@ func holderMain(count int) int {
 			logf("ERROR: gateway http: %v", err)
 		}
 	}()
-	newLimitManager(d).start()
-	logf("started %d zones (domain .%s), dns at %s, gateway http at %s; soft limits: memory=%s cpu=%g pids=%d",
-		d.zones.Count(), zoneDomain(), dnsAddr, gwAddr, fmtBytes(defaultMemoryMax()), defaultCPUMax(), defaultPidsMax())
+	cgEnabled = cgReady()
+	if cgEnabled {
+		go (&cgroupObserver{d: d}).run()
+	}
+	logf("started %d zones (domain .%s), dns at %s, gateway http at %s; cgroup limits=%v defaults: mem=%s cpu=%g pids=%d",
+		d.zones.Count(), zoneDomain(), dnsAddr, gwAddr, cgEnabled, fmtBytes(defaultMemoryMax()), defaultCPUMax(), defaultPidsMax())
 
 	if err := d.serveSocket(); err != nil {
 		logf("ERROR: socket: %v", err)

@@ -17,6 +17,13 @@ spec:
   runtimeClassName: nvidia
   restartPolicy: Always
   nodeName: iv-yebxendp8gwh2yokqhjs
+  # cgroup v2 真实限额：需要 SYS_ADMIN 把 /sys/fs/cgroup 重新挂载为可写并创建
+  # per-zone 子 cgroup；seccomp/AppArmor 需要 unconfined，否则 mount 被拒。
+  securityContext:
+    seccompProfile:
+      type: Unconfined
+    appArmorProfile:
+      type: Unconfined
   initContainers:
   - name: seed-nix
     image: ghcr.io/easydev-org/easy-agent-zones:latest
@@ -59,7 +66,7 @@ spec:
         nvidia.com/gpu: "4"
     securityContext:
       capabilities:
-        add: [NET_ADMIN, NET_RAW]
+        add: [NET_ADMIN, NET_RAW, SYS_ADMIN]
     volumeMounts:
     - name: nix
       mountPath: /nix

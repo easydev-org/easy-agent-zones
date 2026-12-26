@@ -84,6 +84,11 @@ func runSupervisor(count int) int {
 	killZoneProcesses(uidMapCount)
 	_ = os.Remove(filepath.Join(runDir, "holder.pid"))
 
+	// Prepare cgroup v2 (real per-zone limits). Needs CAP_SYS_ADMIN and an
+	// unconfined seccomp/AppArmor profile; if unavailable, limits are disabled.
+	cgRealReady = cgroupSetup()
+	startCgroupServer()
+
 	// Resolve the pod's egress interface for SNAT.
 	wan := detectWanIface()
 

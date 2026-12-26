@@ -17,12 +17,12 @@ import (
 // capabilities and Landlock all happen in the final process image right before
 // exec, exactly like the old C zone-exec.
 type zoneExecArgs struct {
-	Zone  string
-	Cwd   string
-	UID   int
-	GID   int
-	Netfd int
-	NProc int64
+	Zone   string
+	Cwd    string
+	UID    int
+	GID    int
+	Netfd  int
+	Cgroup string
 }
 
 func parseZoneExecArgs(args []string) (*zoneExecArgs, []string, error) {
@@ -54,11 +54,11 @@ func parseZoneExecArgs(args []string) (*zoneExecArgs, []string, error) {
 			}
 			z.GID, _ = strconv.Atoi(args[i+1])
 			i += 2
-		case "--nproc":
+		case "--cgroup":
 			if i+1 >= len(args) {
-				return nil, nil, fmt.Errorf("missing value for --nproc")
+				return nil, nil, fmt.Errorf("missing value for --cgroup")
 			}
-			z.NProc, _ = strconv.ParseInt(args[i+1], 10, 64)
+			z.Cgroup = args[i+1]
 			i += 2
 		case "--netfd":
 			if i+1 >= len(args) {
@@ -138,6 +138,14 @@ func zoneExecMain(args []string) int {
 	// goroutine so the exec happens on the same thread that switched netns.
 	runtime.LockOSThread()
 
+	// 0. Join the zone's cgroup v2 (the supervisor writes cgroup.procs on our
+	// behalf; the holder is in a user namespace and cannot write cgroupfs).
+	if z.Cgroup != "" {
+		if err := cgAdd(z.Cgroup, os.Getpid()); err != nil {
+			fmt.Fprintln(os.Stderr, "zone-exec: join cgroup:", err)
+		}
+	}
+
 	// 1. Enter the zone network namespace while we still have privilege.
 	if z.Netfd >= 0 {
 		if err := unix.Setns(z.Netfd, unix.CLONE_NEWNET); err != nil {
@@ -166,12 +174,6 @@ func zoneExecMain(args []string) int {
 		if err := unix.Setuid(z.UID); err != nil {
 			fmt.Fprintln(os.Stderr, "zone-exec: setuid:", err)
 			return 1
-		}
-	}
-	if z.NProc > 0 {
-		lim := &unix.Rlimit{Cur: uint64(z.NProc), Max: uint64(z.NProc)}
-		if err := unix.Setrlimit(unix.RLIMIT_NPROC, lim); err != nil {
-			fmt.Fprintln(os.Stderr, "zone-exec: setrlimit nproc:", err)
 		}
 	}
 	{
