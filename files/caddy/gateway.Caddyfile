@@ -1,0 +1,21 @@
+{
+    auto_https off
+    admin off
+}
+:80 {
+    # 8080--zone002.zonelocal 或 8080--zone-002.zonelocal -> 10.200.2.2:8080
+    @port header_regexp host Host ^(?<p>[0-9]+)--zone-?0*(?<z>[0-9]+)\.zonelocal$
+    handle @port {
+        reverse_proxy 10.200.{re.z}.2:{re.p} {
+            flush_interval -1
+        }
+    }
+    # zone002.zonelocal 或 zone-002.zonelocal -> 10.200.2.2:80
+    @zone header_regexp host Host ^zone-?0*(?<z>[0-9]+)\.zonelocal$
+    handle @zone {
+        reverse_proxy 10.200.{re.z}.2:80 {
+            flush_interval -1
+        }
+    }
+    respond "Not Found" 404
+}

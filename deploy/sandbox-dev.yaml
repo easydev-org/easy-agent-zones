@@ -1,0 +1,76 @@
+# easy-agent-zones 部署参考（sandbox/dev）
+# 需要：PVC dev-nix（workspace-local）、ConfigMap dev-nix-scripts（seed.sh/bootstrap.sh）
+# 首次：seed-nix initContainer 把镜像 /nix 拷到 PVC；entrypoint 把 /opt/zones 种子同步到 /root/zones 和 /etc/service
+apiVersion: v1
+kind: Pod
+metadata:
+  name: dev
+  namespace: sandbox
+  labels:
+    app: dev
+spec:
+  runtimeClassName: nvidia
+  restartPolicy: Always
+  initContainers:
+  - name: seed-nix
+    image: nixos/nix:latest
+    imagePullPolicy: IfNotPresent
+    command: ["/bin/sh", "/scripts/seed.sh"]
+    volumeMounts:
+    - name: nix
+      mountPath: /mnt/nix
+    - name: nix
+      mountPath: /root
+      subPath: root
+    - name: scripts
+      mountPath: /scripts
+      readOnly: true
+  containers:
+  - name: dev
+    image: easy-agent-zones:latest
+    imagePullPolicy: IfNotPresent
+    env:
+    - name: HOME
+      value: /root
+    - name: PATH
+      value: /root/bin:/root/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/nix/var/nix/profiles/default/sbin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    - name: LD_LIBRARY_PATH
+      value: /usr/lib/x86_64-linux-gnu
+    - name: NIX_SSL_CERT_FILE
+      value: /nix/var/nix/profiles/default/etc/ssl/certs/ca-bundle.crt
+    resources:
+      requests:
+        cpu: "8"
+        memory: 64Gi
+        squat.ai/kvm: "1"
+        squat.ai/tun: "1"
+        nvidia.com/gpu: "4"
+      limits:
+        cpu: "64"
+        memory: 1Ti
+        squat.ai/kvm: "1"
+        squat.ai/tun: "1"
+        nvidia.com/gpu: "4"
+    securityContext:
+      capabilities:
+        add: [NET_ADMIN, NET_RAW]
+    volumeMounts:
+    - name: nix
+      mountPath: /nix
+    - name: nix
+      mountPath: /root
+      subPath: root
+    - name: nix
+      mountPath: /etc/service
+      subPath: service
+    - name: nix
+      mountPath: /home
+      subPath: home
+  volumes:
+  - name: nix
+    persistentVolumeClaim:
+      claimName: dev-nix
+  - name: scripts
+    configMap:
+      name: dev-nix-scripts
+      defaultMode: 493

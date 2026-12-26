@@ -1,0 +1,30 @@
+{
+    auto_https off
+    admin off
+}
+:80 {
+    # ---- sandbox：端口前缀：8080--zone-001.sandbox.<...> -> gateway:80 (Host 重写为 8080--zone001.zonelocal) ----
+    @sandbox-port header_regexp host Host ^(?<p>[0-9]+)--zone-?0*(?<z>[0-9]+)\.sandbox\.(example.com|example\.org)$
+    handle @sandbox-port {
+        reverse_proxy 10.200.0.1:80 {
+            header_up Host {re.p}--zone{re.z}.zonelocal
+            flush_interval -1
+        }
+    }
+    # ---- sandbox：zone 默认 80 ----
+    @sandbox-zone header_regexp host Host ^zone-?0*(?<z>[0-9]+)\.sandbox\.(example.com|example\.org)$
+    handle @sandbox-zone {
+        reverse_proxy 10.200.0.1:80 {
+            header_up Host zone{re.z}.zonelocal
+            flush_interval -1
+        }
+    }
+    # ---- sandbox：opencode ----
+    @opencode host opencode.sandbox.example.com opencode.sandbox.example.org
+    handle @opencode {
+        reverse_proxy 127.0.0.1:4096 {
+            flush_interval -1
+        }
+    }
+    respond "Not Found" 404
+}

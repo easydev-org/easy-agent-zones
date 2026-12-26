@@ -1,0 +1,19 @@
+#!/bin/sh
+export PATH=/nix/var/nix/profiles/zones/bin:/nix/var/nix/profiles/zones/bin:/nix/var/nix/profiles/default/bin:/nix/var/nix/profiles/default/sbin:/usr/bin:/bin
+export http_proxy=http://proxy.example:7890
+export https_proxy=http://proxy.example:7890
+export no_proxy=localhost,127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.svc,.svc.cluster.local
+mkdir -p /etc/nix
+if [ -L /etc/nix/nix.conf ] || [ ! -f /etc/nix/nix.conf ]; then
+  rm -f /etc/nix/nix.conf
+  cat > /etc/nix/nix.conf <<'CONF'
+build-users-group = nixbld
+sandbox = false
+trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=
+experimental-features = nix-command flakes
+substituters = https://mirrors.ustc.edu.cn/nix-channels/store https://cache.nixos.org
+allowed-users = *
+trusted-users = root
+CONF
+fi
+exec nix-daemon --daemon
