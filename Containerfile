@@ -76,7 +76,7 @@ COPY files/service/          /opt/zones/service/
 COPY files/entrypoint.sh     /usr/local/bin/entrypoint.sh
 
 RUN set -e; \
-    export PATH=/nix/var/nix/profiles/default/bin:$PATH; \
+    export PATH=/nix/var/nix/profiles/zones/bin:/nix/var/nix/profiles/default/bin:$PATH; \
     gcc -O2 -o /opt/zones/zone-exec /opt/zones/zone-exec.c; \
     chmod +x /opt/zones/zone-exec /opt/zones/zone-daemon.py /opt/zones/zone-holder.sh \
              /opt/zones/zonectl /opt/zones/clean-restart.py /opt/zones/clean-restart.sh \
