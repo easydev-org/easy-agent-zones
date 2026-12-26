@@ -288,6 +288,19 @@ func (r *zoneRegistry) load() {
 			logf("adopted legacy zone %s (id=%d)", name, n)
 		}
 	}
+	// Zones stored without limits (0) inherit the deployment defaults.
+	dm, dc, dp := defaultMemoryMax(), defaultCPUMax(), defaultPidsMax()
+	for _, z := range r.byName {
+		if z.MemoryMax == 0 {
+			z.MemoryMax = dm
+		}
+		if z.CPUMax == 0 {
+			z.CPUMax = dc
+		}
+		if z.PidsMax == 0 {
+			z.PidsMax = dp
+		}
+	}
 	r.saveLocked()
 }
 
@@ -630,6 +643,22 @@ func (d *Daemon) execInZone(z *Zone, cwd string, argv []string, timeout time.Dur
 	go func() { done <- cmd.Wait() }()
 	select {
 	case err := <-done:
+		peak := int64(0)
+		if cmd.ProcessState != nil {
+			if ru, ok := cmd.ProcessState.SysUsage().(*syscall.Rusage); ok {
+				peak = ru.Maxrss * 1024 // Maxrss is in KiB on Linux
+			}
+		}
+		if z.MemoryMax > 0 && peak > z.MemoryMax {
+			msg := fmt.Sprintf("%s OOM: zone %s (id=%d uid=%d) exec peak rss=%s > limit=%s",
+				time.Now().Format(time.RFC3339), z.Name, z.ID, z.UID(), fmtBytes(peak), fmtBytes(z.MemoryMax))
+			logf("%s", msg)
+			if f, e := os.OpenFile(filepath.Join(z.LogsDir(), "oom.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); e == nil {
+				_, _ = f.WriteString(msg + "\n")
+				_ = f.Close()
+			}
+			return 137, nil
+		}
 		if err != nil {
 			if ee, ok := err.(*exec.ExitError); ok {
 				if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {

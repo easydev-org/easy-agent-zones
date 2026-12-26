@@ -29,7 +29,7 @@ import (
 // zones because every zone has its own uid.
 
 const (
-	memSampleInterval = 200 * time.Millisecond
+	memSampleInterval = 100 * time.Millisecond
 	cpuSampleInterval = 100 * time.Millisecond
 	pageSize          = 4096
 )
@@ -163,7 +163,7 @@ func (m *limitManager) start() {
 	go m.cpuLoop()
 }
 
-// memoryLoop samples RSS every 200ms and kills any zone above its limit.
+// memoryLoop samples RSS every 100ms and kills any zone above its limit.
 func (m *limitManager) memoryLoop() {
 	t := time.NewTicker(memSampleInterval)
 	defer t.Stop()
