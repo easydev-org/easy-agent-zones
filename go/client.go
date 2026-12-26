@@ -46,8 +46,10 @@ func usage() {
   ping
   status
   list                        # list registered zones (name, id, ip)
-  add <name>                  # dynamically add a zone by name (lowercase, digits, '-')
+  add <name> [--mem 16g] [--cpu 2] [--pids 512]   # dynamically add a zone by name
   del <name> [--keep-files]   # dynamically delete a zone (processes + netns + veth + files)
+  limits [<name>]             # show soft limits (all zones or one)
+  limits <name> --mem 16g --cpu 2 --pids 512      # set soft limits
   start [count]               # create/re-adopt default zones zone001..zoneNNN
   exec <zone> [--cwd DIR] -- <cmd...>
   svc ls <zone>
@@ -90,12 +92,106 @@ func ctlClient(args []string) int {
 			usage()
 			return 2
 		}
-		r, err := call(apiRequest{Op: "add", Zone: args[1]})
+		zoneName := ""
+		req := apiRequest{Op: "add"}
+		for i := 1; i < len(args); i++ {
+			switch args[i] {
+			case "--mem":
+				i++
+				if i >= len(args) {
+					usage()
+					return 2
+				}
+				v, err := parseBytes(args[i])
+				if err != nil {
+					fmt.Fprintln(os.Stderr, "ERROR:", err)
+					return 2
+				}
+				req.MemoryMax = v
+				req.HasMem = true
+			case "--cpu":
+				i++
+				if i >= len(args) {
+					usage()
+					return 2
+				}
+				v, _ := strconv.ParseFloat(args[i], 64)
+				req.CPUMax = v
+				req.HasCPU = true
+			case "--pids":
+				i++
+				if i >= len(args) {
+					usage()
+					return 2
+				}
+				v, _ := strconv.ParseInt(args[i], 10, 64)
+				req.PidsMax = v
+				req.HasPids = true
+			default:
+				if zoneName == "" {
+					zoneName = args[i]
+				}
+			}
+		}
+		req.Zone = zoneName
+		r, err := call(req)
 		if err != nil || !r.OK {
 			fmt.Println("ERROR:", errOr(r, err))
 			return 1
 		}
 		fmt.Printf("map[ip:%s ok:true id:%d]\n", r.IP, r.Count)
+	case "limits":
+		req := apiRequest{Op: "limits"}
+		zoneName := ""
+		for i := 1; i < len(args); i++ {
+			switch args[i] {
+			case "--mem":
+				i++
+				if i >= len(args) {
+					usage()
+					return 2
+				}
+				v, err := parseBytes(args[i])
+				if err != nil {
+					fmt.Fprintln(os.Stderr, "ERROR:", err)
+					return 2
+				}
+				req.MemoryMax = v
+				req.HasMem = true
+			case "--cpu":
+				i++
+				if i >= len(args) {
+					usage()
+					return 2
+				}
+				v, _ := strconv.ParseFloat(args[i], 64)
+				req.CPUMax = v
+				req.HasCPU = true
+			case "--pids":
+				i++
+				if i >= len(args) {
+					usage()
+					return 2
+				}
+				v, _ := strconv.ParseInt(args[i], 10, 64)
+				req.PidsMax = v
+				req.HasPids = true
+			default:
+				if zoneName == "" {
+					zoneName = args[i]
+				}
+			}
+		}
+		req.Zone = zoneName
+		r, err := call(req)
+		if err != nil || !r.OK {
+			fmt.Fprintln(os.Stderr, "ERROR:", errOr(r, err))
+			return 1
+		}
+		for _, l := range r.Limits {
+			fmt.Printf("%-12s id=%-4d ip=%-14s mem=%-8s cpu=%-5g pids=%d\n", l.Name, l.ID, l.IP,
+				fmtBytes(l.MemoryMax), l.CPUMax, l.PidsMax)
+		}
 	case "del", "rm":
 		if len(args) < 2 {
 			usage()

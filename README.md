@@ -128,6 +128,35 @@ zone 的标识是**名字**（不是编号）。名字规则：小写字母、�
 
 zone 内环境变量：`ZONE_NAME=<name>`、`ZONE_DOMAIN=<domain>`、`ZONE_FQDN=<name>.<domain>`、`HOME=/home/<name>`。
 
+### 资源软限制（内存 / CPU / 进程数）
+
+非特权 pod 里 `/sys/fs/cgroup` 是只读挂载，无法使用 cgroup v2 的 `memory.max` / `cpu.max`。
+因此在 `zone-daemon` 内实现了**软限制**（不需要额外权限，按 zone 独立 uid 统计，互不影响）：
+
+| 限制 | 默认来源 | 实现 | 超限行为 |
+|---|---|---|---|
+| 内存 `ZONE_MEMORY_MAX` | `config.env` / 环境变量，默认不限 | holder 每 200ms 汇总每个 zone uid 的 RSS | **SIGKILL 该 zone 的 uid 的全部进程**（exec、runsvdir、runsv、服务全部杀掉），记录到 `/home/<zone>/logs/oom.log`；若有服务则按 2s→4s→8s…（最大 30s）退避重启 runsvdir |
+| CPU `ZONE_CPU_MAX` | 默认不限（单位：核，如 `0.5` / `2`） | 每 100ms 采样 zone uid 的 utime+stime，超配额时对 zone 进程 SIGSTOP，按超出量暂停后 SIGCONT | 限制平均 CPU（不是瞬间硬限，暂停最长 2s） |
+| 进程数 `ZONE_PIDS_MAX` | 默认不限 | `zone-exec` 给进程设置 `RLIMIT_NPROC`（按 uid 计数，含线程） | fork 返回 `EAGAIN` |
+
+用法：
+
+```bash
+# 创建时指定
+zonectl add web --mem 16g --cpu 4 --pids 512
+# 修改（运行中生效）
+zonectl limits web --mem 16g --cpu 2
+# 查看
+zonectl limits            # 全部
+zonectl limits web        # 单个
+zonectl list              # 名字 / id / ip
+```
+
+也可以全局设置默认值（`/root/zones/config.env` 或环境变量）：
+`ZONE_MEMORY_MAX=16g`、`ZONE_CPU_MAX=2`、`ZONE_PIDS_MAX=512`。不设置 = 不限。
+**说明**：这是软限制——内存每 200ms 采样一次（两次采样间可能短暂超限），RSS 会重复计入共享页；
+被 OOM 杀掉的 zone 的 `exec` 返回码为 137。真正的内核级硬限制仍需 cgroup v2 可写（需要特权或集群侧委托）。
+
 ### zone 域名
 
 默认域名是 **`.zonelocal`**（可通过 `ZONE_DOMAIN` 环境变量/`config.env` 修改，例如 `internal`）。
@@ -143,7 +172,9 @@ zonectl status
 zonectl list
 # 动态增加 / 删除 zone（无需重启，也不需要重建其他 zone）
 zonectl add web                  # 新建名为 web 的 zone（分配下一个空闲 id）
-zonectl add my-app               # 名字任意（小写字母/数字/-，不含 --）
+zonectl add my-app --mem 16g --cpu 2 --pids 512   # 带资源软限制
+zonectl limits                   # 查看所有 zone 的软限制
+zonectl limits web --mem 16g     # 修改限制
 zonectl del web                  # 删除 web（杀进程 + 删 veth/netns + 删目录 + 注销名字）
 zonectl del web --keep-files     # 只删除运行时（netns/veth/进程），保留 /home/web
 # 进入 zone（PTY 交互 shell，cwd=/home/<name>，独立 netns，Landlock 生效）
@@ -188,6 +219,7 @@ zone-daemon restart
 | `go/nft.go` | nftables SNAT + FORWARD 规则（holder 与 pod netns） |
 | `go/dns.go` | 内置 DNS 服务器（仅注册的 `<name>.<domain>` / `<name>` → 网关；私有域未注册 NXDOMAIN） |
 | `go/proxy.go` | 内置两个 HTTP 反向代理（pod 前置 + 网关；按名字查注册表路由，拒绝 IP Host） |
+| `go/limits.go` | 软限制：RSS 监控 + 整 zone OOM、CPU SIGSTOP/SIGCONT 节流、大小解析 |
 | `go/client.go` | `zonectl` 客户端 + PTY enter + restart |
 | `go/go.mod` / `go/go.sum` | 依赖：netlink / netns / miekg/dns / nftables / creack/pty / x/sys |
 | `files/entrypoint.sh` | 容器入口：同步种子、修 `/etc/nix/nix.conf`、建 `/lib64` loader、exec runsvdir |

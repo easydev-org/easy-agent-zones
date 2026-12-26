@@ -22,6 +22,7 @@ type zoneExecArgs struct {
 	UID   int
 	GID   int
 	Netfd int
+	NProc int64
 }
 
 func parseZoneExecArgs(args []string) (*zoneExecArgs, []string, error) {
@@ -52,6 +53,12 @@ func parseZoneExecArgs(args []string) (*zoneExecArgs, []string, error) {
 				return nil, nil, fmt.Errorf("missing value for --gid")
 			}
 			z.GID, _ = strconv.Atoi(args[i+1])
+			i += 2
+		case "--nproc":
+			if i+1 >= len(args) {
+				return nil, nil, fmt.Errorf("missing value for --nproc")
+			}
+			z.NProc, _ = strconv.ParseInt(args[i+1], 10, 64)
 			i += 2
 		case "--netfd":
 			if i+1 >= len(args) {
@@ -159,6 +166,12 @@ func zoneExecMain(args []string) int {
 		if err := unix.Setuid(z.UID); err != nil {
 			fmt.Fprintln(os.Stderr, "zone-exec: setuid:", err)
 			return 1
+		}
+	}
+	if z.NProc > 0 {
+		lim := &unix.Rlimit{Cur: uint64(z.NProc), Max: uint64(z.NProc)}
+		if err := unix.Setrlimit(unix.RLIMIT_NPROC, lim); err != nil {
+			fmt.Fprintln(os.Stderr, "zone-exec: setrlimit nproc:", err)
 		}
 	}
 	{

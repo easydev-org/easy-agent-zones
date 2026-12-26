@@ -88,8 +88,11 @@ func getenvDefault(k, d string) string {
 // the holder userns and the IP address on the zone bridge: uid = ID, IP =
 // <zoneSubnet>.<ID>.2. The name is the identity; there are no numeric aliases.
 type Zone struct {
-	Name string `json:"name"`
-	ID   int    `json:"id"`
+	Name      string  `json:"name"`
+	ID        int     `json:"id"`
+	MemoryMax int64   `json:"memory_max,omitempty"` // bytes; 0 = unlimited
+	CPUMax    float64 `json:"cpu_max,omitempty"`    // cores; 0 = unlimited
+	PidsMax   int64   `json:"pids_max,omitempty"`   // processes+threads of zone uid; 0 = unlimited
 }
 
 func (z *Zone) UID() int { return z.ID }
@@ -173,7 +176,7 @@ func (r *zoneRegistry) Register(name string) (*Zone, error) {
 	if err != nil {
 		return nil, err
 	}
-	z := &Zone{Name: name, ID: id}
+	z := &Zone{Name: name, ID: id, MemoryMax: defaultMemoryMax(), CPUMax: defaultCPUMax(), PidsMax: defaultPidsMax()}
 	r.byName[name] = z
 	r.usedIDs[id] = true
 	if id >= r.nextID {
@@ -181,6 +184,22 @@ func (r *zoneRegistry) Register(name string) (*Zone, error) {
 	}
 	r.saveLocked()
 	return z, nil
+}
+
+// SetLimits updates the soft limits for an existing zone.
+func (r *zoneRegistry) SetLimits(name string, mem int64, cpu float64, pids int64) error {
+	name = strings.ToLower(name)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	z, ok := r.byName[name]
+	if !ok {
+		return fmt.Errorf("zone %q not found", name)
+	}
+	z.MemoryMax = mem
+	z.CPUMax = cpu
+	z.PidsMax = pids
+	r.saveLocked()
+	return nil
 }
 
 // registerWithID registers a zone with a fixed ID (used to adopt legacy
@@ -195,7 +214,7 @@ func (r *zoneRegistry) registerWithID(name string, id int) *Zone {
 	if id < 1 || id > maxZones || r.usedIDs[id] {
 		return nil
 	}
-	z := &Zone{Name: name, ID: id}
+	z := &Zone{Name: name, ID: id, MemoryMax: defaultMemoryMax(), CPUMax: defaultCPUMax(), PidsMax: defaultPidsMax()}
 	r.byName[name] = z
 	r.usedIDs[id] = true
 	r.nextID = id + 1
@@ -555,6 +574,9 @@ func zoneEnv(z *Zone) []string {
 		"ZONE_NAME=" + z.Name,
 		"ZONE_DOMAIN=" + domain,
 		"ZONE_FQDN=" + z.Name + "." + domain,
+		fmt.Sprintf("ZONE_MEMORY_MAX=%d", z.MemoryMax),
+		fmt.Sprintf("ZONE_CPU_MAX=%g", z.CPUMax),
+		fmt.Sprintf("ZONE_PIDS_MAX=%d", z.PidsMax),
 	}
 	if p := proxyURL(); p != "" {
 		env = append(env, "http_proxy="+p, "https_proxy="+p, "no_proxy="+getenvDefault("ZONE_NO_PROXY", defaultNoProxy))
@@ -572,7 +594,11 @@ func (d *Daemon) zoneCmd(z *Zone, cwd string, argv []string) (*exec.Cmd, error) 
 	}
 	args := []string{"__zone-exec", "--zone", z.Dir(), "--cwd", cwd,
 		"--uid", strconv.Itoa(z.UID()), "--gid", strconv.Itoa(z.UID()),
-		"--netfd", "3", "--"}
+		"--netfd", "3"}
+	if z.PidsMax > 0 {
+		args = append(args, "--nproc", strconv.FormatInt(z.PidsMax, 10))
+	}
+	args = append(args, "--")
 	args = append(args, argv...)
 	cmd := exec.Command(d.exe, args...)
 	cmd.Env = zoneEnv(z)
@@ -606,6 +632,9 @@ func (d *Daemon) execInZone(z *Zone, cwd string, argv []string, timeout time.Dur
 	case err := <-done:
 		if err != nil {
 			if ee, ok := err.(*exec.ExitError); ok {
+				if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+					return 128 + int(ws.Signal()), nil
+				}
 				return ee.ExitCode(), nil
 			}
 			return 1, err
@@ -808,6 +837,12 @@ type apiRequest struct {
 	Rows      int      `json:"rows"`
 	Cols      int      `json:"cols"`
 	KeepFiles bool     `json:"keep_files"`
+	MemoryMax int64    `json:"memory_max"`
+	CPUMax    float64  `json:"cpu_max"`
+	PidsMax   int64    `json:"pids_max"`
+	HasMem    bool     `json:"has_mem"`
+	HasCPU    bool     `json:"has_cpu"`
+	HasPids   bool     `json:"has_pids"`
 }
 
 type apiResponse struct {
@@ -829,6 +864,16 @@ type apiResponse struct {
 	Names    []string         `json:"names,omitempty"`
 	ID       int              `json:"id,omitempty"`
 	IP       string           `json:"ip,omitempty"`
+	Limits   []zoneLimits     `json:"limits,omitempty"`
+}
+
+type zoneLimits struct {
+	Name      string  `json:"name"`
+	ID        int     `json:"id"`
+	IP        string  `json:"ip"`
+	MemoryMax int64   `json:"memory_max"`
+	CPUMax    float64 `json:"cpu_max"`
+	PidsMax   int64   `json:"pids_max"`
 }
 
 func (d *Daemon) serveSocket() error {
@@ -899,15 +944,61 @@ func (d *Daemon) handleClient(c net.Conn) {
 		writeJSON(c, apiResponse{OK: true, Zones: n, Keepers: n, Names: names})
 	case "list":
 		var names []string
+		var lims []zoneLimits
 		for _, z := range d.zones.List() {
 			names = append(names, fmt.Sprintf("%s\t%d\t%s", z.Name, z.ID, z.IP()))
+			lims = append(lims, zoneLimits{Name: z.Name, ID: z.ID, IP: z.IP(),
+				MemoryMax: z.MemoryMax, CPUMax: z.CPUMax, PidsMax: z.PidsMax})
 		}
-		writeJSON(c, apiResponse{OK: true, Names: names})
+		writeJSON(c, apiResponse{OK: true, Names: names, Limits: lims})
+	case "limits":
+		if req.Zone == "" {
+			var lims []zoneLimits
+			for _, z := range d.zones.List() {
+				lims = append(lims, zoneLimits{Name: z.Name, ID: z.ID, IP: z.IP(),
+					MemoryMax: z.MemoryMax, CPUMax: z.CPUMax, PidsMax: z.PidsMax})
+			}
+			writeJSON(c, apiResponse{OK: true, Limits: lims})
+			return
+		}
+		z := d.requireZone(c, req.Zone)
+		if z == nil {
+			return
+		}
+		mem, cpu, pids := z.MemoryMax, z.CPUMax, z.PidsMax
+		if req.HasMem {
+			mem = req.MemoryMax
+		}
+		if req.HasCPU {
+			cpu = req.CPUMax
+		}
+		if req.HasPids {
+			pids = req.PidsMax
+		}
+		if err := d.zones.SetLimits(z.Name, mem, cpu, pids); err != nil {
+			writeJSON(c, apiResponse{OK: false, Error: err.Error()})
+			return
+		}
+		writeJSON(c, apiResponse{OK: true, Limits: []zoneLimits{{Name: z.Name, ID: z.ID, IP: z.IP(),
+			MemoryMax: z.MemoryMax, CPUMax: z.CPUMax, PidsMax: z.PidsMax}}})
 	case "add":
 		z, err := d.addZone(req.Zone)
 		if err != nil {
 			writeJSON(c, apiResponse{OK: false, Error: err.Error()})
 			return
+		}
+		mem, cpu, pids := z.MemoryMax, z.CPUMax, z.PidsMax
+		if req.HasMem {
+			mem = req.MemoryMax
+		}
+		if req.HasCPU {
+			cpu = req.CPUMax
+		}
+		if req.HasPids {
+			pids = req.PidsMax
+		}
+		if req.HasMem || req.HasCPU || req.HasPids {
+			_ = d.zones.SetLimits(z.Name, mem, cpu, pids)
 		}
 		writeJSON(c, apiResponse{OK: true, Count: z.ID, IP: z.IP()})
 	case "del":
@@ -1217,7 +1308,9 @@ func holderMain(count int) int {
 			logf("ERROR: gateway http: %v", err)
 		}
 	}()
-	logf("started %d zones (domain .%s), dns at %s, gateway http at %s", d.zones.Count(), zoneDomain(), dnsAddr, gwAddr)
+	newLimitManager(d).start()
+	logf("started %d zones (domain .%s), dns at %s, gateway http at %s; soft limits: memory=%s cpu=%g pids=%d",
+		d.zones.Count(), zoneDomain(), dnsAddr, gwAddr, fmtBytes(defaultMemoryMax()), defaultCPUMax(), defaultPidsMax())
 
 	if err := d.serveSocket(); err != nil {
 		logf("ERROR: socket: %v", err)
