@@ -6,7 +6,10 @@
 - **独立文件边界**：只能写自己的 `/home/zoneNNN`，可读其他 zone（只读）；由 **Landlock** + uid 强制
 - **独立网络**：独立 netns（127.0.0.1 只访问自己、端口互不冲突），**不能直连其他 zone IP**，
   只能通过 `*.zonelocal` 域名经网关（10.200.0.1:80）访问
+- **常驻服务**：每个 zone 一个 `runsvdir -P /home/zoneNNN/service`，进程退出自动重启
 - **独立 nix profile**：`nix profile add` 装到各自 `$HOME`，`/nix/store` 共享只读
+- **基础镜像只装 zone 基础设施所需**（runit / python3 / util-linux / iproute2 / iptables / dnsmasq / caddy），
+  开发工具（qemu、gcc、git 等）由 zone 内用户按需 `nix profile add`
 - **常驻服务**：每个 zone 一个 `runsvdir -P /home/zoneNNN/service`，进程退出自动重启
 
 ## 架构

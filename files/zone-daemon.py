@@ -158,7 +158,7 @@ def setup_gateway():
     if not os.path.exists(conf):
         log("WARN: gateway Caddyfile missing:", conf)
         return None
-    caddy = "/root/.nix-profile/bin/caddy"
+    caddy = "/nix/var/nix/profiles/zones/bin/caddy"
     if not os.path.exists(caddy):
         log("WARN: caddy not found:", caddy)
         return None
@@ -261,7 +261,7 @@ def ensure_zone_links(n):
 def zone_env(zone):
     return {
         "HOME": zone,
-        "PATH": "/root/.nix-profile/bin:/nix/var/nix/profiles/zones/bin:/nix/var/nix/profiles/default/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "PATH": "/nix/var/nix/profiles/zones/bin:/nix/var/nix/profiles/default/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         "TERM": os.environ.get("TERM", "xterm-256color"),
         "http_proxy": "http://proxy.example:7890",
         "https_proxy": "http://proxy.example:7890",

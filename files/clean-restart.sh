@@ -1,2 +1,2 @@
 #!/bin/sh
-exec /root/.nix-profile/bin/python3 /root/zones/bin/clean-restart.py
+exec /nix/var/nix/profiles/zones/bin/python3 /root/zones/bin/clean-restart.py

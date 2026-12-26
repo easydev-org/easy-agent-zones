@@ -1,7 +1,7 @@
 #!/bin/sh
 # zone-holder: pod 启动时运行。创建 userns+netns holder，并在其中启动 zone-daemon。
 # 同时在 pod netns 里创建 uplink veth，并把它移入 holder netns，让 zone 能出网/访问集群 DNS。
-export PATH=/root/.nix-profile/bin:/nix/var/nix/profiles/zones/bin:/nix/var/nix/profiles/default/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH=/nix/var/nix/profiles/zones/bin:/nix/var/nix/profiles/default/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ZONES_ROOT=/root/zones
 RUN_DIR=$ZONES_ROOT/run
 BIN_DIR=$ZONES_ROOT/bin

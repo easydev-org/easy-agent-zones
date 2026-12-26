@@ -1,5 +1,5 @@
 #!/bin/sh
-export PATH=/nix/var/nix/profiles/zones/bin:/nix/var/nix/profiles/zones/bin:/nix/var/nix/profiles/default/bin:/nix/var/nix/profiles/default/sbin:/usr/bin:/bin
+export PATH=/nix/var/nix/profiles/zones/bin:/nix/var/nix/profiles/default/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export http_proxy=http://proxy.example:7890
 export https_proxy=http://proxy.example:7890
 export no_proxy=localhost,127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.svc,.svc.cluster.local

@@ -43,22 +43,31 @@ RUN mkdir -p /root/.config/nix && \
     printf 'experimental-features = nix-command flakes\nsubstituters = https://mirrors.ustc.edu.cn/nix-channels/store https://cache.nixos.org\ntrusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=\n' > /root/.config/nix/nix.conf && \
     printf '{\n  "flakes": [\n    {\n      "from": {"type": "indirect", "id": "nixpkgs"},\n      "to": {"type": "tarball", "url": "https://mirrors.ustc.edu.cn/nix-channels/nixpkgs-26.11/nixexprs.tar.zst"}\n    }\n  ],\n  "version": 2\n}\n' > /root/.config/nix/registry.json
 
-# 最小工具集（全部 nix）：装到独立 profile，避免与镜像自带 profile 冲突。
-# 逐个安装并递增 priority（后者优先），避免 gcc/binutils 等文件冲突。
+# 最小工具集：只装 zone 基础设施需要的（其余开发工具由 zone 内用户用 nix 自己装）
+#   runit      runsvdir / runsv / sv
+#   python3    zone-daemon.py / zonectl / clean-restart.py
+#   util-linux unshare / nsenter
+#   iproute2   ip（bridge / veth / netns）
+#   iptables   zone 间隔离规则 + SNAT
+#   dnsmasq    *.zonelocal 解析
+#   caddy      pod 内转发 + 网关
 RUN set -e; \
     export PATH=/nix/var/nix/profiles/default/bin:$PATH; \
     P=/nix/var/nix/profiles/zones; \
     nix profile add --no-warn-dirty --profile "$P" --priority 10 nixpkgs#runit; \
     prio=11; \
-    for pkg in qemu OVMF python3 git curl cacert gcc gnumake binutils file unzip zip xz zstd \
-               e2fsprogs dosfstools mtools xorriso cpio iproute2 iptables dnsmasq procps \
-               sshpass jq caddy; do \
+    for pkg in python3 util-linux iproute2 iptables dnsmasq caddy; do \
       nix profile add --no-warn-dirty --profile "$P" --priority $prio "nixpkgs#$pkg" || exit 1; \
       prio=$((prio + 1)); \
     done; \
     ls -la /nix/var/nix/profiles/zones/bin/runsvdir \
            /nix/var/nix/profiles/zones/bin/caddy \
-           /nix/var/nix/profiles/zones/bin/qemu-system-x86_64
+           /nix/var/nix/profiles/zones/bin/unshare \
+           /nix/var/nix/profiles/zones/bin/nsenter \
+           /nix/var/nix/profiles/zones/bin/ip \
+           /nix/var/nix/profiles/zones/bin/iptables \
+           /nix/var/nix/profiles/zones/bin/dnsmasq \
+           /nix/var/nix/profiles/zones/bin/python3
 
 # 让默认 profile 的 PATH 包含 zones profile 的 bin（用 .profile / entrypoint 加）
 RUN printf 'export PATH="/nix/var/nix/profiles/zones/bin:$PATH"\n' > /root/.zones-path.sh
@@ -75,9 +84,10 @@ COPY files/caddy/gateway.Caddyfile /opt/zones/caddy/gateway.Caddyfile
 COPY files/service/          /opt/zones/service/
 COPY files/entrypoint.sh     /usr/local/bin/entrypoint.sh
 
+# 编译 zone-exec：gcc 只在构建期临时用（nix shell），不留在 profile
 RUN set -e; \
     export PATH=/nix/var/nix/profiles/zones/bin:/nix/var/nix/profiles/default/bin:$PATH; \
-    gcc -O2 -o /opt/zones/zone-exec /opt/zones/zone-exec.c; \
+    nix shell nixpkgs#gcc -c sh -c 'gcc -O2 -o /opt/zones/zone-exec /opt/zones/zone-exec.c'; \
     chmod +x /opt/zones/zone-exec /opt/zones/zone-daemon.py /opt/zones/zone-holder.sh \
              /opt/zones/zonectl /opt/zones/clean-restart.py /opt/zones/clean-restart.sh \
              /opt/zones/service/*/run /usr/local/bin/entrypoint.sh

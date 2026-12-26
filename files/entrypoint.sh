@@ -1,6 +1,6 @@
 #!/bin/sh
 set -e
-export PATH=/root/.nix-profile/bin:/nix/var/nix/profiles/zones/bin:/nix/var/nix/profiles/default/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH=/nix/var/nix/profiles/zones/bin:/nix/var/nix/profiles/default/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 # 1. /root/zones（PVC 上）：缺什么补什么（种子在镜像 /opt/zones）
 mkdir -p /root/zones/bin /root/zones/caddy /root/zones/run /root/zones/dns
@@ -46,7 +46,7 @@ LD=$(ls /nix/store/*-glibc-*/lib/ld-linux-x86-64.so.2 2>/dev/null | head -1)
 # 5. /root/.bashrc 里补 PATH / 代理（如果还没有）
 if [ -f /root/.bashrc ] && ! grep -q 'nix-profile/bin' /root/.bashrc 2>/dev/null; then
   cat >> /root/.bashrc <<'RC'
-export PATH="$HOME/.nix-profile/bin:$HOME/bin:/nix/var/nix/profiles/zones/bin:/nix/var/nix/profiles/default/bin:$PATH"
+export PATH=/nix/var/nix/profiles/zones/bin:/nix/var/nix/profiles/default/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export http_proxy="${http_proxy:-http://proxy.example:7890}"
 export https_proxy="${https_proxy:-http://proxy.example:7890}"
