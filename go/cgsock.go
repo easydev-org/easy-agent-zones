@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"encoding/json"
-	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -187,5 +186,3 @@ func writeJSONLine(c net.Conn, v any) error {
 	_, err := c.Write(append(b, '\n'))
 	return err
 }
-
-var _ = fmt.Sprintf

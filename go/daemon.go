@@ -187,7 +187,7 @@ func (r *zoneRegistry) Register(name string) (*Zone, error) {
 	return z, nil
 }
 
-// SetLimits updates the soft limits for an existing zone.
+// SetLimits updates the cgroup limits for an existing zone.
 func (r *zoneRegistry) SetLimits(name string, mem int64, cpu float64, pids int64) error {
 	name = strings.ToLower(name)
 	r.mu.Lock()

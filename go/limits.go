@@ -9,9 +9,9 @@ import (
 	"strings"
 )
 
-// Soft-limit machinery was removed: limits are now real cgroup v2 limits
-// (see cgroup.go). This file keeps small shared helpers (size parsing/format,
-// OOM event records) used by the cgroup observer and the CLI.
+// Shared helpers for limits/OOM reporting: size parsing/formatting, default
+// limit values from env, and OOM event records (the kernel cgroup v2 OOM killer
+// does the actual killing; cgroup.go's observer records events).
 
 type oomRecord struct {
 	Time      string   `json:"time"`
@@ -20,7 +20,7 @@ type oomRecord struct {
 	UID       int      `json:"uid"`
 	RSSBytes  int64    `json:"rss_bytes"`
 	Limit     int64    `json:"limit_bytes"`
-	Kind      string   `json:"kind"` // "exec" or "service"
+	Kind      string   `json:"kind"` // "cgroup"
 	Exit      int      `json:"exit_code,omitempty"`
 	VictimPID int      `json:"victim_pid,omitempty"`
 	VictimRSS int64    `json:"victim_rss_bytes,omitempty"`

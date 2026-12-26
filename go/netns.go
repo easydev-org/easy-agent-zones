@@ -97,8 +97,3 @@ func handleFor(fd int) (*netlink.Handle, error) {
 	// NewHandleAt fail with "protocol not supported".
 	return netlink.NewHandleAt(netns.NsHandle(fd), unix.NETLINK_ROUTE)
 }
-
-// netnsFdPath returns /proc/self/fd/N (only useful inside this process).
-func netnsFdPath(fd int) string {
-	return fmt.Sprintf("/proc/self/fd/%d", fd)
-}

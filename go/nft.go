@@ -1,14 +1,12 @@
 package main
 
 import (
-	"encoding/binary"
 	"fmt"
 	"net"
 	"strings"
 
 	"github.com/google/nftables"
 	"github.com/google/nftables/expr"
-	"golang.org/x/sys/unix"
 )
 
 // zoneTableName returns an nftables table name unique to this zone subnet so a
@@ -197,6 +195,3 @@ func mustCIDR(s string) *net.IPNet {
 	}
 	return n
 }
-
-var _ = binary.BigEndian
-var _ = unix.NFTA_CHAIN_TABLE

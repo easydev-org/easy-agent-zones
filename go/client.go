@@ -48,9 +48,9 @@ func usage() {
   list                        # list registered zones (name, id, ip)
   add <name> [--mem 16g] [--cpu 2] [--pids 512]   # dynamically add a zone by name
   del <name> [--keep-files]   # dynamically delete a zone (processes + netns + veth + files)
-  limits [<name>]             # show soft limits and last OOM event (all zones or one)
+  limits [<name>]             # show limits, live usage and last OOM event (all zones or one)
   oomlog <name> [lines]       # show OOM history of a zone (killed processes, time, rss)
-  limits <name> --mem 16g --cpu 2 --pids 512      # set soft limits
+  limits <name> --mem 16g --cpu 2 --pids 512      # set cgroup limits (dynamic, no restart)
   start [count]               # create/re-adopt default zones zone001..zoneNNN
   exec <zone> [--cwd DIR] -- <cmd...>
   svc ls <zone>

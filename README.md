@@ -177,8 +177,8 @@ zonectl status
 zonectl list
 # 动态增加 / 删除 zone（无需重启，也不需要重建其他 zone）
 zonectl add web                  # 新建名为 web 的 zone（分配下一个空闲 id）
-zonectl add my-app --mem 16g --cpu 2 --pids 512   # 带资源软限制
-zonectl limits                   # 查看所有 zone 的软限制
+zonectl add my-app --mem 16g --cpu 2 --pids 512   # 带 cgroup 资源限制
+zonectl limits                   # 查看所有 zone 的资源限制
 zonectl limits web --mem 16g     # 修改限制
 zonectl del web                  # 删除 web（杀进程 + 删 veth/netns + 删目录 + 注销名字）
 zonectl del web --keep-files     # 只删除运行时（netns/veth/进程），保留 /home/web

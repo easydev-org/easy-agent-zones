@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -166,5 +165,3 @@ func (d *Daemon) gatewayProxy() http.Handler {
 		newReverseProxy(target).ServeHTTP(w, r)
 	})
 }
-
-var _ = fmt.Sprintf
