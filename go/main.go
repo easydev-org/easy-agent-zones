@@ -88,6 +88,7 @@ func runSupervisor(count int) int {
 	// unconfined seccomp/AppArmor profile; if unavailable, limits are disabled.
 	cgRealReady = cgroupSetup()
 	startCgroupServer()
+	procHideSetup()
 
 	// Resolve the pod's egress interface for SNAT.
 	wan := detectWanIface()

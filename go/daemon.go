@@ -1417,6 +1417,17 @@ func holderMain(count int) int {
 	}()
 	cgEnabled = cgReady()
 	if cgEnabled {
+		// Ensure the cgroup exists (and limits are applied) for every zone loaded
+		// from the registry, including ones whose cgroup dir was lost/recreated.
+		okCount := 0
+		for _, z := range d.zones.List() {
+			if err := cgApply(z.Name, z.MemoryMax, z.CPUMax, z.PidsMax); err != nil {
+				logf("WARN: zone %s: cgroup init: %v", z.Name, err)
+				continue
+			}
+			okCount++
+		}
+		logf("cgroup: %d/%d zones have cgroup limits applied", okCount, d.zones.Count())
 		go (&cgroupObserver{d: d}).run()
 	}
 	logf("started %d zones (domain .%s), dns at %s, gateway http at %s; cgroup limits=%v defaults: mem=%s cpu=%g pids=%d",

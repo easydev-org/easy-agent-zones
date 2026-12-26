@@ -304,3 +304,17 @@ func (m *cgroupObserver) run() {
 type cgroupObserver struct {
 	d *Daemon
 }
+
+// procHideSetup remounts /proc with hidepid=2 so processes in a zone uid
+// (uid 1..N in the holder userns, outer 20001+...) can only see their own
+// processes; root (uid 0, the operator) still sees everything. Also hides
+// other uid processes from /proc/<pid>. Needs CAP_SYS_ADMIN (same as cgroup).
+func procHideSetup() bool {
+	err := unix.Mount("proc", "/proc", "proc", unix.MS_REMOUNT|unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, "hidepid=2")
+	if err != nil {
+		logf("proc hidepid=2: remount failed: %v", err)
+		return false
+	}
+	logf("proc hidepid=2: enabled (zone uids only see their own processes)")
+	return true
+}
