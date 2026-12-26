@@ -150,10 +150,12 @@ zone 内环境变量：`ZONE_NAME=<name>`、`ZONE_DOMAIN=<domain>`、`ZONE_FQDN=
   holder 在 userns 内无法写 cgroupfs，所以通过 Unix socket `/root/zones/run/cgroup.sock` 请求
   supervisor 代为创建/调整 cgroup；`__zone-exec` 启动时请求把进程加入该 zone 的 cgroup 后再降权 exec，
   因此 runsvdir / runsv / 服务 / exec 全部在 zone cgroup 内。
-- **前提**：pod 需要 `SYS_ADMIN`（以及 seccomp/AppArmor unconfined）才能把 `/sys/fs/cgroup`
-  remount 为可写并操作子 cgroup。**当前 `sandbox` 命名空间的 `sandbox-pod-security` 策略禁止
-  `SYS_ADMIN`**，daemon 启动时会检测并禁用 cgroup 限额（`limits` 显示配置值但无 cgroup 生效）；
-  如果允许给 pod 加 `SYS_ADMIN`（或放开策略/由集群委托可写 cgroup 子树），同一二进制会自动启用真实限额。
+- **前提**：pod 需要 `SYS_ADMIN`（以及 seccomp/AppArmor unconfined）才能操作 cgroup v2 子 cgroup。
+  **当前 `sandbox` 命名空间的 `sandbox-pod-security` 策略禁止 `SYS_ADMIN`**（会拒绝创建 pod），
+  所以开发/验证先放在 `default` 命名空间（无该策略）：给容器加 `SYS_ADMIN`、pod 级
+  `seccompProfile/appArmorProfile: Unconfined` 即可，daemon 启动日志会打印
+  `cgroup: v2 ready ... cgroup limits=true`；若环境不允许，daemon 自动检测并降级为
+  `cgroup limits=false`（仅显示配置值，不生效）。待 `sandbox` 策略放开后把 pod 移回即可，代码不用改。
 - 查看 OOM：
 
   - zone 内：`cat $HOME/logs/oom.log`、`cat $HOME/last_oom.json`（`kind=cgroup`，含 `oom_kill_count`、`memory_peak`）
