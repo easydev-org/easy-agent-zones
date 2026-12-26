@@ -64,4 +64,8 @@ if [ -f /root/zones/config.env ]; then
   set +a
 fi
 
+# runsvdir lives in the zones profile (runit) or the default profile (older images)
+if [ -x /nix/var/nix/profiles/zones/bin/runsvdir ]; then
+  exec /nix/var/nix/profiles/zones/bin/runsvdir -P /etc/service
+fi
 exec /nix/var/nix/profiles/default/bin/runsvdir -P /etc/service
