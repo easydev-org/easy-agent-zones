@@ -62,7 +62,16 @@ func createNetns() (*os.File, error) {
 		return nil, fmt.Errorf("parse netns fd rights: %v", err)
 	}
 	_ = cmd.Wait()
-	return os.NewFile(uintptr(rights[0]), "netns"), nil
+	f := os.NewFile(uintptr(rights[0]), "netns")
+	// Bring up loopback inside the new namespace so 127.0.0.1 works for the
+	// zone (independent per-zone loopback).
+	if h, err := handleFor(int(f.Fd())); err == nil {
+		if lo, err := h.LinkByName("lo"); err == nil {
+			_ = h.LinkSetUp(lo)
+		}
+		h.Close()
+	}
+	return f, nil
 }
 
 // __mknetns is the helper process body: it runs in the new netns, sends its

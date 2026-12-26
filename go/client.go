@@ -45,7 +45,8 @@ func usage() {
 	fmt.Println(`usage: zonectl <command> ...
   ping
   status
-  add <zone>
+  add <zone>                  # dynamically add a zone (also fixes a missing zone)
+  del <zone> [--keep-files]   # dynamically delete a zone (processes + netns + veth + files)
   start [count]
   exec <zone> [--cwd DIR] -- <cmd...>
   svc ls <zone>
@@ -81,6 +82,19 @@ func ctlClient(args []string) int {
 		}
 		n, _ := strconv.Atoi(args[1])
 		r, err := call(apiRequest{Op: "add", Zone: n})
+		if err != nil || !r.OK {
+			fmt.Println("ERROR:", errOr(r, err))
+			return 1
+		}
+		fmt.Println("map[ok:true]")
+	case "del", "rm":
+		if len(args) < 2 {
+			usage()
+			return 2
+		}
+		n, _ := strconv.Atoi(args[1])
+		keep := len(args) > 2 && args[2] == "--keep-files"
+		r, err := call(apiRequest{Op: "del", Zone: n, KeepFiles: keep})
 		if err != nil || !r.OK {
 			fmt.Println("ERROR:", errOr(r, err))
 			return 1

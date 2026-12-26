@@ -105,11 +105,11 @@ func gatewayProxy() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := r.Host
 		if m := gwPortRe.FindStringSubmatch(host); m != nil {
-			newReverseProxy(fmt.Sprintf("10.200.%s.2:%s", m[2], m[1])).ServeHTTP(w, r)
+			newReverseProxy(fmt.Sprintf("%s.%s.2:%s", zoneSubnet, m[2], m[1])).ServeHTTP(w, r)
 			return
 		}
 		if m := gwZoneRe.FindStringSubmatch(host); m != nil {
-			newReverseProxy(fmt.Sprintf("10.200.%s.2:80", m[1])).ServeHTTP(w, r)
+			newReverseProxy(fmt.Sprintf("%s.%s.2:80", zoneSubnet, m[1])).ServeHTTP(w, r)
 			return
 		}
 		http.Error(w, "Not Found", http.StatusNotFound)

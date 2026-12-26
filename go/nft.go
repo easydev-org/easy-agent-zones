@@ -19,6 +19,7 @@ func nftIfname(name string) []byte {
 // nftEnsureSNAT installs an nftables table "zones" in the current netns with:
 //   - postrouting NAT chain: masquerade traffic from the zone subnet(s) leaving via oifname
 //   - forward filter chain: accept in/out traffic for the zone subnet
+//
 // It is idempotent: an existing table with the same name is deleted first.
 func nftEnsureSNAT(tableName, oifname string, srcNets []*net.IPNet) error {
 	c, err := nftables.New()

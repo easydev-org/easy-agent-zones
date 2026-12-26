@@ -54,7 +54,7 @@ runsvdir (PID 1)
 | `zone-daemon __holder N` | 内部：holder 进程（userns+netns），建网络/DNS/网关/zone |
 | `zone-daemon __zone-exec ...` | 内部：进入 zone netns → 降权 → ambient CAP_NET_BIND_SERVICE → Landlock → exec |
 | `zone-daemon __mknetns` | 内部：在 CLONE_NEWNET 中把 netns fd 发回 holder 后退出（无 keeper） |
-| `zone-daemon <ctl...>` | 客户端（原 `zonectl`）：ping / status / add / start / exec / enter / svc / restart |
+| `zone-daemon <ctl...>` | 客户端（原 `zonectl`）：ping / status / add / del / start / exec / enter / svc / restart |
 | `zone-daemon restart` | 杀掉 holder，由 runit 自动重启并清理旧 zone 进程 |
 
 ### 相对旧实现（Python + shell + C + dnsmasq + caddy + iptables）的变化
@@ -108,6 +108,10 @@ podman build --build-arg http_proxy=http://proxy.example:7890 \
 ```bash
 # 状态（/root/zones/bin/zonectl 是 zone-daemon 的软链）
 zonectl status
+# 动态增加 / 删除 zone（无需重启，也不需要重建其他 zone）
+zonectl add 101                  # 新建 zone101（netns + veth + 目录 + DNS 自动生效）
+zonectl del 101                  # 删除 zone101（杀进程 + 删 veth/netns + 删目录）
+zonectl del 101 --keep-files     # 只删除运行时（netns/veth/进程），保留 /home/zone101
 # 进入 zone（PTY 交互 shell，cwd=/home/zone001，uid=1，独立 netns，Landlock 生效）
 zonectl enter 1
 # 非交互执行
