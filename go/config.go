@@ -63,3 +63,15 @@ func sandboxDomainSuffixes() []string {
 func proxyURL() string {
 	return os.Getenv("ZONE_PROXY")
 }
+
+// zoneDomain returns the private DNS domain used for zone names (default
+// "zonelocal"). It is deliberately a single-label top-level name not delegated
+// in the IANA root zone, so it cannot collide with real public domains.
+// Do NOT use a name ending in ".local" (reserved for mDNS, RFC 6762).
+func zoneDomain() string {
+	d := strings.ToLower(strings.Trim(os.Getenv("ZONE_DOMAIN"), " ."))
+	if d == "" {
+		d = "zonelocal"
+	}
+	return d
+}

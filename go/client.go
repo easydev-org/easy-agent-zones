@@ -45,9 +45,10 @@ func usage() {
 	fmt.Println(`usage: zonectl <command> ...
   ping
   status
-  add <zone>                  # dynamically add a zone (also fixes a missing zone)
-  del <zone> [--keep-files]   # dynamically delete a zone (processes + netns + veth + files)
-  start [count]
+  list                        # list registered zones (name, id, ip)
+  add <name>                  # dynamically add a zone by name (lowercase, digits, '-')
+  del <name> [--keep-files]   # dynamically delete a zone (processes + netns + veth + files)
+  start [count]               # create/re-adopt default zones zone001..zoneNNN
   exec <zone> [--cwd DIR] -- <cmd...>
   svc ls <zone>
   svc add <zone> <name> -- <cmd...>
@@ -75,26 +76,33 @@ func ctlClient(args []string) int {
 			return 1
 		}
 		fmt.Printf("map[keepers:%d ok:true zones:%d]\n", r.Keepers, r.Zones)
+	case "list":
+		r, err := call(apiRequest{Op: "list"})
+		if err != nil || !r.OK {
+			fmt.Println("ERROR:", errOr(r, err))
+			return 1
+		}
+		for _, n := range r.Names {
+			fmt.Println(n)
+		}
 	case "add":
 		if len(args) < 2 {
 			usage()
 			return 2
 		}
-		n, _ := strconv.Atoi(args[1])
-		r, err := call(apiRequest{Op: "add", Zone: n})
+		r, err := call(apiRequest{Op: "add", Zone: args[1]})
 		if err != nil || !r.OK {
 			fmt.Println("ERROR:", errOr(r, err))
 			return 1
 		}
-		fmt.Println("map[ok:true]")
+		fmt.Printf("map[ip:%s ok:true id:%d]\n", r.IP, r.Count)
 	case "del", "rm":
 		if len(args) < 2 {
 			usage()
 			return 2
 		}
-		n, _ := strconv.Atoi(args[1])
 		keep := len(args) > 2 && args[2] == "--keep-files"
-		r, err := call(apiRequest{Op: "del", Zone: n, KeepFiles: keep})
+		r, err := call(apiRequest{Op: "del", Zone: args[1], KeepFiles: keep})
 		if err != nil || !r.OK {
 			fmt.Println("ERROR:", errOr(r, err))
 			return 1
@@ -152,11 +160,7 @@ func cmdExec(args []string) int {
 		usage()
 		return 2
 	}
-	zone, err := strconv.Atoi(args[0])
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "bad zone:", args[0])
-		return 2
-	}
+	zone := args[0]
 	rest := args[1:]
 	cwd := ""
 	if len(rest) >= 2 && rest[0] == "--cwd" {
@@ -185,11 +189,7 @@ func cmdEnter(args []string) int {
 		usage()
 		return 2
 	}
-	zone, err := strconv.Atoi(args[0])
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "bad zone:", args[0])
-		return 2
-	}
+	zone := args[0]
 	// Get local terminal size.
 	rows, cols := uint16(24), uint16(80)
 	if ws, err := unix.IoctlGetWinsize(int(os.Stdin.Fd()), unix.TIOCGWINSZ); err == nil {
@@ -250,11 +250,7 @@ func cmdSvc(args []string) int {
 		return 2
 	}
 	sub := args[0]
-	zone, err := strconv.Atoi(args[1])
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "bad zone:", args[1])
-		return 2
-	}
+	zone := args[1]
 	switch sub {
 	case "ls":
 		r, err := call(apiRequest{Op: "svc_list", Zone: zone})
@@ -263,7 +259,7 @@ func cmdSvc(args []string) int {
 			return 1
 		}
 		if len(r.Services) == 0 {
-			fmt.Printf("zone-%03d: (no services)\n", zone)
+			fmt.Printf("%s: (no services)\n", zone)
 			return 0
 		}
 		for _, s := range r.Services {

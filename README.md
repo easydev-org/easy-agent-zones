@@ -1,15 +1,15 @@
 # easy-agent-zones
 
-在**单个 sandbox pod** 内提供 100 个互相隔离的「zone」（`/home/zone001` … `/home/zone100`），
+在**单个 sandbox pod** 内提供 100 个互相隔离的「zone」（`/home/<name>`（默认 `zone001` … `zone100`）），
 所有基础设施由一个 Go 二进制 **`zone-daemon`** 提供（all-in-one，不依赖 Python / dnsmasq / Caddy / iptables 二进制）。
 
 每个 zone 拥有：
 
-- **独立文件边界**：只能写自己的 `/home/zoneNNN`，可读其他 zone（只读）；由 **Landlock** + uid 强制
+- **独立文件边界**：只能写自己的 `/home/<name>`，可读其他 zone（只读）；由 **Landlock** + uid 强制
 - **独立网络**：独立 netns（127.0.0.1 只访问自己、端口互不冲突），**不能直连其他 zone IP**，
-  只能通过 `*.zonelocal` 域名经网关（10.200.0.1:80）访问
+  只能通过 `*.<ZONE_DOMAIN>`（默认 `*.zonelocal`）域名经网关（10.200.0.1:80）访问
 - **独立 nix profile**：`nix profile add` 装到各自 `$HOME`，`/nix/store` 共享只读
-- **常驻服务**：每个 zone 一个 `runsvdir -P /home/zoneNNN/service`，进程退出自动重启
+- **常驻服务**：每个 zone 一个 `runsvdir -P /home/<name>/service`，进程退出自动重启
 
 ## 架构
 
@@ -22,14 +22,14 @@ runsvdir (PID 1)
       │     ├── 建 up-pod/up-holder veth，把 up-holder 移入 holder netns
       │     ├── nftables SNAT + FORWARD（10.200/16, 10.201/16）
       │     ├── 路由 10.200.0.0/16 via 10.201.0.2
-      │     ├── HTTP :80（原 pod caddy：*.sandbox.* → 网关，Host 重写为 *.zonelocal；opencode.* → 127.0.0.1:4096）
+      │     ├── HTTP :80（原 pod caddy：*.sandbox.* → 网关，Host 重写为 *.<ZONE_DOMAIN>；opencode.* → 127.0.0.1:4096）
       │     └── /etc/resolv.conf → 10.200.0.1
       └── holder（用自己 re-exec 进 userns + netns）
             ├── br0 10.200.0.1/16、uplink up-holder 10.201.0.2/16 + 默认路由
             ├── 100 × netns（fd 持有，**没有 keeper 进程**）+ veth eN 10.200.N.2/16
             ├── bridge port isolation（vN isolated on）：zone 之间 L2 不通，到网关仍通
-            ├── DNS :53（*.zonelocal → 10.200.0.1；其他转发 172.18.0.10）
-            ├── 网关 HTTP 10.200.0.1:80（<port>--zoneNNN.zonelocal → 10.200.N.2:<port>）
+            ├── DNS :53（仅注册的 <name>.<ZONE_DOMAIN> → 10.200.0.1；其他转发 172.18.0.10）
+            ├── 网关 HTTP 10.200.0.1:80（<port>--<name>.<ZONE_DOMAIN> → <ID 对应 IP>:<port>）
             ├── 每 zone runsvdir（仅当 service/ 下有服务）
             └── Unix socket /root/zones/run/zone.sock（JSON API）
 ```
@@ -39,9 +39,9 @@ runsvdir (PID 1)
 | 从 zone 内访问 | 结果 |
 |---|---|
 | `127.0.0.1:<port>` | 自己 zone 的服务（loopback 独立） |
-| `10.200.0.1:53` | 网关 DNS（`zoneNNN.zonelocal` → `10.200.0.1`） |
-| `10.200.0.1:80` + `Host: 8080--zone002.zonelocal` | 经网关访问 zone-002 的 8080 |
-| `10.200.0.1:80` + `Host: 10.200.0.1` 等 IP 字面量 | ❌ 403（禁止以 IP 访问网关，必须用 `*.zonelocal` 域名） |
+| `10.200.0.1:53` | 网关 DNS（`<name>.<ZONE_DOMAIN>` → `10.200.0.1`） |
+| `10.200.0.1:80` + `Host: 8080--web.zonelocal` | 经网关访问 zone `web` 的 8080 |
+| `10.200.0.1:80` + `Host: 10.200.0.1` 等 IP 字面量 | ❌ 403（禁止以 IP 访问网关，必须用 zone 域名） |
 | 直连 `10.200.2.2:8080`（其他 zone IP） | ❌ bridge port isolation 阻断 |
 | 访问 `172.18.x.x` / 外网 | 经 uplink + SNAT 出网 |
 
@@ -100,11 +100,12 @@ Containerfile 里不包含任何私有域名/代理地址，构建不需要代�
 - `capabilities: add [NET_ADMIN, NET_RAW]`（建 bridge/veth、写 nftables）
 - 可选 `runtimeClassName: nvidia`、`squat.ai/kvm`、`squat.ai/tun`
 - 域名入口：外部网关把 `*.<zone>.sandbox.<你的域名>` 转发到本 pod 的 :80 即可；
-  pod 内 `zone-daemon` 把 `<port>--zoneNNN.sandbox.<域名>` / `zoneNNN.sandbox.<域名>` 重写为
-  `<port>--zoneNNN.zonelocal` / `zoneNNN.zonelocal` 并转发到网关 `10.200.0.1:80`。
+  pod 内 `zone-daemon` 把 `<port>--<name>.sandbox.<域名>` / `<name>.sandbox.<域名>` 重写为
+  `<port>--<name>.<ZONE_DOMAIN>` / `<name>.<ZONE_DOMAIN>` 并转发到网关 `10.200.0.1:80`。
 - **环境相关配置不写死在仓库里**，通过 PVC 上的 `/root/zones/config.env`（或环境变量）注入：
   ```sh
   # /root/zones/config.env
+  ZONE_DOMAIN=zonelocal                          # zone 私有域名（默认 zonelocal；勿用 *.local）
   ZONE_SANDBOX_DOMAINS=example.com,example.org   # 允许的 sandbox 公网域名后缀
   ZONE_PROXY=http://proxy.example:7890           # 可选：zone/nix 使用的 HTTP 代理
   ZONE_OPENCODE_UPSTREAM=127.0.0.1:4096          # opencode.sandbox.<域名> 的后端
@@ -113,23 +114,48 @@ Containerfile 里不包含任何私有域名/代理地址，构建不需要代�
 
 ## 使用
 
+### zone 命名
+
+zone 的标识是**名字**（不是编号）。名字规则：小写字母、数字、`-`，最长 63 字符，不能包含 `--`（避免与 `<port>--<zone>` 冲突）。
+默认启动时会创建/接管 `zone001` … `zone100` 这 100 个名字；其它任意名字用 `zonectl add <name>` 动态创建。
+
+内部会给每个 zone 分配一个从 1 开始的最小可用数字 **ID**，只用于：
+- 外层 uid：`20000 + ID`（zone 内看到的是 uid = ID）
+- 网关网段 IP：`10.200.<ID>.2`
+
+名字是唯一标识，**不存在数字别名**：只有 `zone001` / `zone002` 这种确切注册的名字能解析和路由；
+`zone1`、`zone-001`、`zone2`、`zone-002` 都不会命中。
+
+zone 内环境变量：`ZONE_NAME=<name>`、`ZONE_DOMAIN=<domain>`、`ZONE_FQDN=<name>.<domain>`、`HOME=/home/<name>`。
+
+### zone 域名
+
+默认域名是 **`.zonelocal`**（可通过 `ZONE_DOMAIN` 环境变量/`config.env` 修改，例如 `internal`）。
+选它是因为它不在 IANA 根区中、公网 DNS 不会解析，不会与真实域名冲突；
+**不建议**用 `.zones.local` 这类以 `.local` 结尾的名字（`local` 保留给 mDNS，RFC 6762，很多解析器会拦截）。
+私有域名下未注册的名字由内置 DNS 直接返回 NXDOMAIN，不会转发到上游。
+
+### 常用命令
+
 ```bash
-# 状态（/root/zones/bin/zonectl 是 zone-daemon 的软链）
+# 状态、列出所有 zone（name / id / ip）
 zonectl status
+zonectl list
 # 动态增加 / 删除 zone（无需重启，也不需要重建其他 zone）
-zonectl add 101                  # 新建 zone101（netns + veth + 目录 + DNS 自动生效）
-zonectl del 101                  # 删除 zone101（杀进程 + 删 veth/netns + 删目录）
-zonectl del 101 --keep-files     # 只删除运行时（netns/veth/进程），保留 /home/zone101
-# 进入 zone（PTY 交互 shell，cwd=/home/zone001，uid=1，独立 netns，Landlock 生效）
-zonectl enter 1
+zonectl add web                  # 新建名为 web 的 zone（分配下一个空闲 id）
+zonectl add my-app               # 名字任意（小写字母/数字/-，不含 --）
+zonectl del web                  # 删除 web（杀进程 + 删 veth/netns + 删目录 + 注销名字）
+zonectl del web --keep-files     # 只删除运行时（netns/veth/进程），保留 /home/web
+# 进入 zone（PTY 交互 shell，cwd=/home/<name>，独立 netns，Landlock 生效）
+zonectl enter web
 # 非交互执行
-zonectl exec 1 -- sh -c 'ls /home; cat /home/zone002/.bashrc'
+zonectl exec web -- sh -c 'ls /home; echo $ZONE_FQDN'
 # 常驻服务
-zonectl svc add 2 web -- python3 -m http.server 80
-zonectl svc ls 2
-zonectl svc logs 2 web
-zonectl svc restart|stop|start|enable|disable 2 web
-zonectl svc del 2 web
+zonectl svc add web http -- python3 -m http.server 80
+zonectl svc ls web
+zonectl svc logs web http
+zonectl svc restart|stop|start|enable|disable web http
+zonectl svc del web http
 # 重启 zone 网络（清理由 supervisor 自动完成）
 zone-daemon restart
 ```
@@ -137,7 +163,7 @@ zone-daemon restart
 ### 目录布局（PVC）
 
 ```
-/home/zoneNNN/            ← zone 真实目录（属主外层 20000+N）
+/home/<name>/             ← zone 真实目录（属主外层 20000+ID）
 ├── .bashrc .profile
 ├── tmp/                  TMPDIR（Landlock 下 /tmp 不可写）
 ├── logs/                 服务日志
@@ -146,7 +172,8 @@ zone-daemon restart
 
 /root/zones/
 ├── bin/zone-daemon       单一二进制（软链 zonectl / clean-restart）
-└── run/                  holder.pid / zone.sock / holder.log
+├── config.env            部署私有配置（不入库：ZONE_DOMAIN / ZONE_SANDBOX_DOMAINS / ZONE_PROXY ...）
+└── run/                  holder.pid / zone.sock / zones.json（名字↔ID 注册表）
 ```
 
 ## 源码结构
@@ -154,12 +181,13 @@ zone-daemon restart
 | 文件 | 作用 |
 |---|---|
 | `go/main.go` | 入口、parent 进程（holder 启动、uplink veth、SNAT、pod :80 代理、resolv.conf） |
+| `go/config.go` | 配置加载（`config.env`：`ZONE_DOMAIN`、sandbox 域名、代理、opencode 上游） |
 | `go/daemon.go` | holder 进程：br0/veth/netns 管理、zone 目录、服务、Unix socket API、DNS/网关启动 |
 | `go/netns.go` | 无 keeper 的 netns 创建（`__mknetns` + SCM_RIGHTS fd 回传） |
 | `go/exec.go` | `__zone-exec`：setns → setuid/gid → ambient CAP_NET_BIND_SERVICE → Landlock → exec |
 | `go/nft.go` | nftables SNAT + FORWARD 规则（holder 与 pod netns） |
-| `go/dns.go` | 内置 DNS 服务器（`*.zonelocal` → 网关，其他转发上游） |
-| `go/proxy.go` | 内置两个 HTTP 反向代理（pod 前置 + 网关） |
+| `go/dns.go` | 内置 DNS 服务器（仅注册的 `<name>.<domain>` / `<name>` → 网关；私有域未注册 NXDOMAIN） |
+| `go/proxy.go` | 内置两个 HTTP 反向代理（pod 前置 + 网关；按名字查注册表路由，拒绝 IP Host） |
 | `go/client.go` | `zonectl` 客户端 + PTY enter + restart |
 | `go/go.mod` / `go/go.sum` | 依赖：netlink / netns / miekg/dns / nftables / creack/pty / x/sys |
 | `files/entrypoint.sh` | 容器入口：同步种子、修 `/etc/nix/nix.conf`、建 `/lib64` loader、exec runsvdir |

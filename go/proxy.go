@@ -11,24 +11,12 @@ import (
 	"time"
 )
 
-var (
-	// 8080--zone-002.zonelocal
-	gwPortRe = regexp.MustCompile(`^(?P<p>[0-9]+)--zone-?0*(?P<z>[0-9]+)\.zonelocal(?::[0-9]+)?$`)
-	// zone-002.zonelocal
-	gwZoneRe = regexp.MustCompile(`^zone-?0*(?P<z>[0-9]+)\.zonelocal(?::[0-9]+)?$`)
-)
+// zoneNameLabelRe matches a DNS label usable as a zone name. "--" is not
+// allowed so that "<port>--<name>" host prefixes are unambiguous.
+var zoneNameLabelRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 
-// podHostPatterns builds the Host regexps for the configurable public sandbox
-// domains: <port>--zoneNNN.sandbox.<suffix> and zoneNNN.sandbox.<suffix>.
-func podHostPatterns() (portRe, zoneRe *regexp.Regexp) {
-	var suffixes []string
-	for _, d := range sandboxDomainSuffixes() {
-		suffixes = append(suffixes, regexp.QuoteMeta(d))
-	}
-	alt := strings.Join(suffixes, "|")
-	portRe = regexp.MustCompile(`^(?P<p>[0-9]+)--zone-?0*(?P<z>[0-9]+)\.sandbox\.(?:` + alt + `)(?::[0-9]+)?$`)
-	zoneRe = regexp.MustCompile(`^zone-?0*(?P<z>[0-9]+)\.sandbox\.(?:` + alt + `)(?::[0-9]+)?$`)
-	return
+func validZoneName(name string) bool {
+	return len(name) <= 63 && zoneNameLabelRe.MatchString(name) && !strings.Contains(name, "--")
 }
 
 // hostOnly strips an optional :port from a Host header value.
@@ -40,8 +28,7 @@ func hostOnly(host string) string {
 }
 
 // isIPHost reports whether a Host header is a bare IP literal (IPv4 or IPv6)
-// rather than a DNS name. Requests addressed to the gateway by IP are refused:
-// zones may only reach other zones through *.zonelocal host names.
+// rather than a DNS name. Requests addressed to the gateway by IP are refused.
 func isIPHost(host string) bool {
 	if host == "" {
 		return true
@@ -49,21 +36,38 @@ func isIPHost(host string) bool {
 	return net.ParseIP(hostOnly(host)) != nil
 }
 
-func isOpencodeHost(host string) bool {
-	host = strings.ToLower(host)
-	if i := strings.LastIndex(host, ":"); i >= 0 {
-		host = host[:i]
-	}
-	for _, d := range sandboxDomainSuffixes() {
-		if host == "opencode.sandbox."+strings.ToLower(d) {
-			return true
+// parseZoneHost parses a Host of the form "<port>--<name>" or "<name>"
+// (without domain). It returns the zone name and port (80 when omitted).
+func parseZoneHost(prefix string) (name string, port string, ok bool) {
+	prefix = strings.ToLower(prefix)
+	if i := strings.Index(prefix, "--"); i > 0 {
+		p := prefix[:i]
+		if isDigits(p) {
+			rest := prefix[i+2:]
+			if validZoneName(rest) {
+				return rest, p, true
+			}
+			return "", "", false
 		}
 	}
-	return false
+	if validZoneName(prefix) {
+		return prefix, "80", true
+	}
+	return "", "", false
 }
 
-// newReverseProxy builds a streaming-friendly reverse proxy to target (host:port).
-// It does not rewrite the request Host; callers can mutate r.Host beforehand.
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func newReverseProxy(target string) *httputil.ReverseProxy {
 	u := &url.URL{Scheme: "http", Host: target}
 	return &httputil.ReverseProxy{
@@ -89,55 +93,78 @@ func newReverseProxy(target string) *httputil.ReverseProxy {
 	}
 }
 
-// podProxy is the in-pod HTTP front door (old sandbox-caddy). It rewrites
-// *.sandbox.<domain> hosts to *.zonelocal and forwards to the gateway
-// (10.200.0.1:80), and forwards opencode.sandbox.<domain> to the opencode upstream.
+// podProxy is the in-pod HTTP front door. It rewrites
+// <port>--<name>.sandbox.<suffix> (or <name>.sandbox.<suffix>) to
+// <port>--<name>.<zoneDomain> (or <name>.<zoneDomain>) and forwards to the
+// gateway; opencode.sandbox.<suffix> goes to the opencode upstream.
 func podProxy(gateway, opencode string) http.Handler {
 	gw := newReverseProxy(gateway)
 	oc := newReverseProxy(opencode)
-	portRe, zoneRe := podHostPatterns()
+	domain := zoneDomain()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := r.Host
 		if isIPHost(host) {
-			http.Error(w, "Forbidden: IP access is not allowed; use a *.zonelocal host name", http.StatusForbidden)
+			http.Error(w, "Forbidden: IP access is not allowed; use a zone host name", http.StatusForbidden)
 			return
 		}
-		if m := portRe.FindStringSubmatch(host); m != nil {
-			r.Host = m[1] + "--zone" + m[2] + ".zonelocal"
+		h := strings.ToLower(hostOnly(host))
+		for _, suffix := range sandboxDomainSuffixes() {
+			sb := ".sandbox." + strings.ToLower(suffix)
+			if h == "opencode"+sb {
+				oc.ServeHTTP(w, r)
+				return
+			}
+			if !strings.HasSuffix(h, sb) {
+				continue
+			}
+			prefix := strings.TrimSuffix(h, sb)
+			name, port, ok := parseZoneHost(prefix)
+			if !ok {
+				break
+			}
+			if port == "80" {
+				r.Host = name + "." + domain
+			} else {
+				r.Host = port + "--" + name + "." + domain
+			}
 			gw.ServeHTTP(w, r)
-			return
-		}
-		if m := zoneRe.FindStringSubmatch(host); m != nil {
-			r.Host = "zone" + m[1] + ".zonelocal"
-			gw.ServeHTTP(w, r)
-			return
-		}
-		if isOpencodeHost(host) {
-			oc.ServeHTTP(w, r)
 			return
 		}
 		http.Error(w, "Not Found", http.StatusNotFound)
 	})
 }
 
-// gatewayProxy is the zone network gateway HTTP server (old gateway-caddy).
-// It listens on 10.200.0.1:80 inside the holder netns and routes by Host to
-// 10.200.<z>.2:<port>.
-func gatewayProxy() http.Handler {
+// gatewayProxy is the zone network gateway HTTP server inside the holder
+// netns. It listens on 10.200.0.1:80 and routes by Host to the registered
+// zone's IP:<port>. Only exact registered names match; there is no numeric
+// zero-padding alias.
+func (d *Daemon) gatewayProxy() http.Handler {
+	domain := zoneDomain()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := r.Host
 		if isIPHost(host) {
-			http.Error(w, "Forbidden: IP access is not allowed; use <port>--zoneNNN.zonelocal or zoneNNN.zonelocal", http.StatusForbidden)
+			http.Error(w, "Forbidden: IP access is not allowed; use <port>--<zone>."+domain+" or <zone>."+domain, http.StatusForbidden)
 			return
 		}
-		if m := gwPortRe.FindStringSubmatch(host); m != nil {
-			newReverseProxy(fmt.Sprintf("%s.%s.2:%s", zoneSubnet, m[2], m[1])).ServeHTTP(w, r)
+		h := strings.ToLower(hostOnly(host))
+		suffix := "." + domain
+		if !strings.HasSuffix(h, suffix) {
+			http.Error(w, "Not Found", http.StatusNotFound)
 			return
 		}
-		if m := gwZoneRe.FindStringSubmatch(host); m != nil {
-			newReverseProxy(fmt.Sprintf("%s.%s.2:80", zoneSubnet, m[1])).ServeHTTP(w, r)
+		name, port, ok := parseZoneHost(strings.TrimSuffix(h, suffix))
+		if !ok {
+			http.Error(w, "Not Found", http.StatusNotFound)
 			return
 		}
-		http.Error(w, "Not Found", http.StatusNotFound)
+		z := d.zones.Get(name)
+		if z == nil {
+			http.Error(w, "Not Found: unknown zone", http.StatusNotFound)
+			return
+		}
+		target := net.JoinHostPort(z.IP(), port)
+		newReverseProxy(target).ServeHTTP(w, r)
 	})
 }
+
+var _ = fmt.Sprintf

@@ -3,45 +3,55 @@ package main
 import (
 	"fmt"
 	"net"
-	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/miekg/dns"
 )
 
-// zoneNameRe matches zone names that resolve to the gateway IP:
-//
-//	zone001.zonelocal, zone-001.zonelocal, zone-001, anything.zonelocal, zonelocal
-var zoneNameRe = regexp.MustCompile(`^(?:[a-z0-9-]+\.)*zonelocal\.?$|^zone-?0*\d+\.?$`)
-
 type dnsServer struct {
 	addr     string
 	upstream string
 	gwIP     net.IP
-	mu       sync.Mutex
-	zoneIPs  map[string]net.IP
+	domain   string
+	exists   func(string) bool
 	udp      *dns.Server
 	tcp      *dns.Server
 }
 
-func newDNSServer(addr, upstream, gwIP string) *dnsServer {
+func newDNSServer(addr, upstream, gwIP string, exists func(string) bool) *dnsServer {
 	if _, _, err := net.SplitHostPort(upstream); err != nil {
 		upstream = net.JoinHostPort(upstream, "53")
 	}
-	s := &dnsServer{
+	return &dnsServer{
 		addr:     addr,
 		upstream: upstream,
 		gwIP:     net.ParseIP(gwIP).To4(),
-		zoneIPs:  map[string]net.IP{},
+		domain:   zoneDomain(),
+		exists:   exists,
 	}
-	for i := 1; i <= 1000; i++ {
-		ip := net.ParseIP(fmt.Sprintf("%s.%d.2", zoneSubnet, i)).To4()
-		s.zoneIPs[fmt.Sprintf("zone%03d", i)] = ip
-		s.zoneIPs[fmt.Sprintf("zone-%03d", i)] = ip
+}
+
+// zoneForQuery returns the zone name if qname is either "<name>.<domain>" or
+// a bare registered zone name. Only registered names match: there is no
+// zero-padding or hyphen alias (zone2 != zone002 != zone-002).
+func (s *dnsServer) zoneForQuery(qname string) (string, bool) {
+	name := strings.ToLower(strings.TrimSuffix(qname, "."))
+	suffix := "." + s.domain
+	if strings.HasSuffix(name, suffix) {
+		label := strings.TrimSuffix(name, suffix)
+		if label != "" && !strings.Contains(label, ".") && s.exists != nil && s.exists(label) {
+			return label, true
+		}
+		return "", false
 	}
-	return s
+	if name == s.domain {
+		return "", false
+	}
+	if !strings.Contains(name, ".") && s.exists != nil && s.exists(name) {
+		return name, true
+	}
+	return "", false
 }
 
 func (s *dnsServer) handle(w dns.ResponseWriter, r *dns.Msg) {
@@ -51,26 +61,28 @@ func (s *dnsServer) handle(w dns.ResponseWriter, r *dns.Msg) {
 	}
 	q := r.Question[0]
 	name := strings.ToLower(strings.TrimSuffix(q.Name, "."))
-	isZone := zoneNameRe.MatchString(q.Name)
+	inDomain := name == s.domain || strings.HasSuffix(name, "."+s.domain)
 
-	if isZone {
+	if _, ok := s.zoneForQuery(q.Name); ok {
 		m := new(dns.Msg)
 		m.SetReply(r)
 		m.Authoritative = true
 		m.RecursionAvailable = true
 		if q.Qtype == dns.TypeA {
-			target := s.gwIP
-			// If we know an exact zoneN name, still resolve to gateway: zones
-			// must only reach each other through the gateway (by hostname).
-			if ip, ok := s.zoneIPs[name]; ok {
-				target = s.gwIP
-				_ = ip
-			}
 			m.Answer = append(m.Answer, &dns.A{
 				Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
-				A:   target,
+				A:   s.gwIP,
 			})
 		}
+		_ = w.WriteMsg(m)
+		return
+	}
+	if inDomain {
+		// Unknown zone name inside the private domain: answer NXDOMAIN
+		// authoritatively instead of leaking the query to the upstream DNS.
+		m := new(dns.Msg)
+		m.SetRcode(r, dns.RcodeNameError)
+		m.Authoritative = true
 		_ = w.WriteMsg(m)
 		return
 	}
@@ -79,7 +91,6 @@ func (s *dnsServer) handle(w dns.ResponseWriter, r *dns.Msg) {
 	c := &dns.Client{Net: "udp", Timeout: 4 * time.Second}
 	resp, _, err := c.Exchange(r, s.upstream)
 	if err != nil {
-		// Retry over TCP once (truncated / large answers, or flaky upstream).
 		c2 := &dns.Client{Net: "tcp", Timeout: 4 * time.Second}
 		resp, _, err = c2.Exchange(r, s.upstream)
 	}

@@ -41,7 +41,6 @@ var (
 	uplinkNet    = envOr("ZONE_UPLINK_NET", "10.201")
 	dnsUpstream  = envOr("ZONE_DNS_UPSTREAM", "172.18.0.10")
 
-	uidBase     = envInt("ZONE_UID_BASE", 20000)
 	uidMapBase  = envInt("ZONE_UIDMAP_BASE", 20001)
 	uidMapCount = envInt("ZONE_UIDMAP_COUNT", maxZones)
 	homeRoot    = envOr("ZONE_HOME_ROOT", "/home")
@@ -74,28 +73,7 @@ func logf(format string, a ...any) {
 	fmt.Printf("[zone-daemon] "+format+"\n", a...)
 }
 
-func zoneUID(n int) int        { return n }
-func zoneDir(n int) string     { return filepath.Join(homeRoot, fmt.Sprintf("zone%03d", n)) }
-func zoneSvcDir(n int) string  { return filepath.Join(zoneDir(n), "service") }
-func zoneLogsDir(n int) string { return filepath.Join(zoneDir(n), "logs") }
-func zoneIP(n int) string      { return fmt.Sprintf("%s.%d.2", zoneSubnet, n) }
-
 const defaultNoProxy = "localhost,127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.svc,.svc.cluster.local"
-
-func zoneEnv(n int) []string {
-	zone := zoneDir(n)
-	env := []string{
-		"HOME=" + zone,
-		"PATH=" + zoneEnvPath,
-		"TERM=" + getenvDefault("TERM", "xterm-256color"),
-		"NIX_REMOTE=daemon",
-		"TMPDIR=" + filepath.Join(zone, "tmp"),
-	}
-	if p := proxyURL(); p != "" {
-		env = append(env, "http_proxy="+p, "https_proxy="+p, "no_proxy="+getenvDefault("ZONE_NO_PROXY", defaultNoProxy))
-	}
-	return env
-}
 
 func getenvDefault(k, d string) string {
 	if v := os.Getenv(k); v != "" {
@@ -104,26 +82,220 @@ func getenvDefault(k, d string) string {
 	return d
 }
 
+// ---------- zone registry ----------
+
+// Zone is a named zone. Its numeric ID (1..maxZones) determines the uid inside
+// the holder userns and the IP address on the zone bridge: uid = ID, IP =
+// <zoneSubnet>.<ID>.2. The name is the identity; there are no numeric aliases.
+type Zone struct {
+	Name string `json:"name"`
+	ID   int    `json:"id"`
+}
+
+func (z *Zone) UID() int { return z.ID }
+func (z *Zone) Dir() string {
+	return filepath.Join(homeRoot, z.Name)
+}
+func (z *Zone) SvcDir() string  { return filepath.Join(z.Dir(), "service") }
+func (z *Zone) LogsDir() string { return filepath.Join(z.Dir(), "logs") }
+func (z *Zone) IP() string      { return fmt.Sprintf("%s.%d.2", zoneSubnet, z.ID) }
+
+type zoneRegistry struct {
+	mu        sync.RWMutex
+	byName    map[string]*Zone
+	usedIDs   map[int]bool
+	nextID    int
+	statePath string
+}
+
+type registryFile struct {
+	NextID int    `json:"next_id"`
+	Zones  []Zone `json:"zones"`
+}
+
+func newRegistry() *zoneRegistry {
+	return &zoneRegistry{
+		byName:    map[string]*Zone{},
+		usedIDs:   map[int]bool{},
+		nextID:    1,
+		statePath: filepath.Join(runDir, "zones.json"),
+	}
+}
+
+func (r *zoneRegistry) Get(name string) *Zone {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.byName[strings.ToLower(name)]
+}
+
+func (r *zoneRegistry) Exists(name string) bool {
+	return r.Get(name) != nil
+}
+
+func (r *zoneRegistry) List() []*Zone {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]*Zone, 0, len(r.byName))
+	for _, z := range r.byName {
+		out = append(out, z)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+func (r *zoneRegistry) Count() int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return len(r.byName)
+}
+
+func (r *zoneRegistry) allocIDLocked() (int, error) {
+	for i := 1; i <= maxZones; i++ {
+		if !r.usedIDs[i] {
+			return i, nil
+		}
+	}
+	return 0, fmt.Errorf("zone limit reached (%d)", maxZones)
+}
+
+// Register adds a zone name. If the name already exists it is returned as-is.
+func (r *zoneRegistry) Register(name string) (*Zone, error) {
+	name = strings.ToLower(name)
+	if !validZoneName(name) {
+		return nil, fmt.Errorf("invalid zone name %q (allowed: lowercase letters, digits, '-'; max 63 chars; no '--')", name)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if z, ok := r.byName[name]; ok {
+		return z, nil
+	}
+	id, err := r.allocIDLocked()
+	if err != nil {
+		return nil, err
+	}
+	z := &Zone{Name: name, ID: id}
+	r.byName[name] = z
+	r.usedIDs[id] = true
+	if id >= r.nextID {
+		r.nextID = id + 1
+	}
+	r.saveLocked()
+	return z, nil
+}
+
+// registerWithID registers a zone with a fixed ID (used to adopt legacy
+// zoneNNN directories whose uid/IP depend on the number).
+func (r *zoneRegistry) registerWithID(name string, id int) *Zone {
+	name = strings.ToLower(name)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if z, ok := r.byName[name]; ok {
+		return z
+	}
+	if id < 1 || id > maxZones || r.usedIDs[id] {
+		return nil
+	}
+	z := &Zone{Name: name, ID: id}
+	r.byName[name] = z
+	r.usedIDs[id] = true
+	r.nextID = id + 1
+	return z
+}
+
+func (r *zoneRegistry) Remove(name string) bool {
+	name = strings.ToLower(name)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	z, ok := r.byName[name]
+	if !ok {
+		return false
+	}
+	delete(r.byName, name)
+	delete(r.usedIDs, z.ID)
+	r.saveLocked()
+	return true
+}
+
+func (r *zoneRegistry) saveLocked() {
+	_ = os.MkdirAll(filepath.Dir(r.statePath), 0o755)
+	f := registryFile{NextID: r.nextID}
+	for _, z := range r.byName {
+		f.Zones = append(f.Zones, *z)
+	}
+	sort.Slice(f.Zones, func(i, j int) bool { return f.Zones[i].ID < f.Zones[j].ID })
+	b, err := json.MarshalIndent(f, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(r.statePath, b, 0o644)
+}
+
+// load restores the registry from zones.json and adopts legacy zoneNNN
+// directories found in homeRoot.
+func (r *zoneRegistry) load() {
+	if b, err := os.ReadFile(r.statePath); err == nil {
+		var f registryFile
+		if json.Unmarshal(b, &f) == nil {
+			for _, z := range f.Zones {
+				if z.ID >= 1 && z.ID <= maxZones && validZoneName(z.Name) && !r.usedIDs[z.ID] {
+					zz := z
+					r.byName[zz.Name] = &zz
+					r.usedIDs[zz.ID] = true
+					if zz.ID >= r.nextID {
+						r.nextID = zz.ID + 1
+					}
+				}
+			}
+		}
+	}
+	// Adopt legacy /home/zoneNNN dirs (name zone001..zoneNNN, id = number).
+	entries, _ := os.ReadDir(homeRoot)
+	legacyRe := regexp.MustCompile(`^zone(\d{1,3})$`)
+	var legacy []int
+	for _, e := range entries {
+		m := legacyRe.FindStringSubmatch(e.Name())
+		if m == nil || !e.IsDir() {
+			continue
+		}
+		n, _ := strconv.Atoi(m[1])
+		if n >= 1 && n <= maxZones && !r.usedIDs[n] && !r.Exists(e.Name()) {
+			legacy = append(legacy, n)
+		}
+	}
+	sort.Ints(legacy)
+	for _, n := range legacy {
+		name := fmt.Sprintf("zone%03d", n)
+		if r.registerWithID(name, n) != nil {
+			logf("adopted legacy zone %s (id=%d)", name, n)
+		}
+	}
+	r.saveLocked()
+}
+
+// ---------- daemon ----------
+
 // Daemon is the holder-side state.
 type Daemon struct {
 	exe      string
-	count    int
 	br       *netlink.Bridge
 	mu       sync.Mutex
-	netns    map[int]*os.File
-	children map[int]*exec.Cmd
+	netns    map[string]*os.File
+	children map[string]*exec.Cmd
+	zones    *zoneRegistry
 	dns      *dnsServer
 	gwHTTP   *http.Server
 }
 
-func newDaemon(count int) *Daemon {
+func newDaemon() *Daemon {
 	exe, _ := os.Executable()
-	return &Daemon{
+	d := &Daemon{
 		exe:      exe,
-		count:    count,
-		netns:    map[int]*os.File{},
-		children: map[int]*exec.Cmd{},
+		netns:    map[string]*os.File{},
+		children: map[string]*exec.Cmd{},
+		zones:    newRegistry(),
 	}
+	d.zones.load()
+	return d
 }
 
 // ---------- holder network setup ----------
@@ -199,23 +371,22 @@ func (d *Daemon) setupUplink() error {
 
 // ---------- zone netns ----------
 
-func (d *Daemon) ensureZoneNetns(n int) (*os.File, error) {
+func (d *Daemon) ensureZoneNetns(z *Zone) (*os.File, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if f, ok := d.netns[n]; ok {
+	if f, ok := d.netns[z.Name]; ok {
 		return f, nil
 	}
 	f, err := createNetns()
 	if err != nil {
 		return nil, err
 	}
-	d.netns[n] = f
+	d.netns[z.Name] = f
 	return f, nil
 }
 
-func (d *Daemon) setupZoneVeth(n int, f *os.File) error {
-	vName, eName := fmt.Sprintf("v%d", n), fmt.Sprintf("e%d", n)
-	// Clean any stale veth from a previous attempt.
+func (d *Daemon) setupZoneVeth(z *Zone, f *os.File) error {
+	vName, eName := fmt.Sprintf("v%d", z.ID), fmt.Sprintf("e%d", z.ID)
 	if old, err := netlink.LinkByName(vName); err == nil {
 		_ = netlink.LinkDel(old)
 	}
@@ -236,9 +407,8 @@ func (d *Daemon) setupZoneVeth(n int, f *os.File) error {
 	if err := netlink.LinkSetMaster(v, d.br); err != nil {
 		return fmt.Errorf("set master: %w", err)
 	}
-	// Enable bridge port isolation so zones can reach the gateway but not each other.
 	if err := netlink.LinkSetIsolated(v, true); err != nil {
-		logf("WARN: zone %d: set isolated failed: %v", n, err)
+		logf("WARN: zone %s: set isolated failed: %v", z.Name, err)
 	}
 	if err := netlink.LinkSetUp(v); err != nil {
 		return fmt.Errorf("up %s: %w", vName, err)
@@ -246,22 +416,21 @@ func (d *Daemon) setupZoneVeth(n int, f *os.File) error {
 	if err := netlink.LinkSetNsFd(e, int(f.Fd())); err != nil {
 		return fmt.Errorf("move %s into zone netns: %w", eName, err)
 	}
-	// Configure inside the zone netns through a handle bound to its fd.
 	h, err := handleFor(int(f.Fd()))
 	if err != nil {
-		return fmt.Errorf("netlink handle for zone %d: %w", n, err)
+		return fmt.Errorf("netlink handle for zone %s: %w", z.Name, err)
 	}
 	defer h.Close()
 	el, err := h.LinkByName(eName)
 	if err != nil {
-		return fmt.Errorf("zone %d: find %s: %w", n, eName, err)
+		return fmt.Errorf("zone %s: find %s: %w", z.Name, eName, err)
 	}
 	if err := h.LinkSetUp(el); err != nil {
-		return fmt.Errorf("zone %d: up %s: %w", n, eName, err)
+		return fmt.Errorf("zone %s: up %s: %w", z.Name, eName, err)
 	}
-	addr, _ := netlink.ParseAddr(zoneIP(n) + "/" + bridgeMask)
+	addr, _ := netlink.ParseAddr(z.IP() + "/" + bridgeMask)
 	if err := h.AddrAdd(el, addr); err != nil && !isExist(err) {
-		return fmt.Errorf("zone %d: addr: %w", n, err)
+		return fmt.Errorf("zone %s: addr: %w", z.Name, err)
 	}
 	def := &netlink.Route{
 		LinkIndex: el.Attrs().Index,
@@ -269,81 +438,76 @@ func (d *Daemon) setupZoneVeth(n int, f *os.File) error {
 		Gw:        net.ParseIP(bridgeIP),
 	}
 	if err := h.RouteReplace(def); err != nil {
-		return fmt.Errorf("zone %d: default route: %w", n, err)
+		return fmt.Errorf("zone %s: default route: %w", z.Name, err)
 	}
 	return nil
 }
 
-func (d *Daemon) ensureZoneNet(n int) error {
-	if n < 1 || n > maxZones {
-		return fmt.Errorf("zone %d out of range 1..%d", n, maxZones)
-	}
+func (d *Daemon) ensureZoneNet(z *Zone) error {
 	d.mu.Lock()
-	_, had := d.netns[n]
+	_, had := d.netns[z.Name]
 	d.mu.Unlock()
-	f, err := d.ensureZoneNetns(n)
+	f, err := d.ensureZoneNetns(z)
 	if err != nil {
 		return err
 	}
-	// Existing zone with a live veth: keep it (do not recreate the veth, which
-	// would drop the zone's connectivity).
 	if had {
-		if _, err := netlink.LinkByName(fmt.Sprintf("v%d", n)); err == nil {
+		if _, err := netlink.LinkByName(fmt.Sprintf("v%d", z.ID)); err == nil {
 			return nil
 		}
 	}
-	return d.setupZoneVeth(n, f)
+	return d.setupZoneVeth(z, f)
 }
 
 // deleteZone removes a zone at runtime: kills its processes, deletes its veth,
-// releases the netns fd (destroying the namespace) and removes its files.
-func (d *Daemon) deleteZone(n int, keepFiles bool) error {
-	if n < 1 || n > maxZones {
-		return fmt.Errorf("zone %d out of range 1..%d", n, maxZones)
+// releases the netns fd (destroying the namespace), removes its files unless
+// keepFiles is set, and unregisters the name.
+func (d *Daemon) deleteZone(name string, keepFiles bool) error {
+	name = strings.ToLower(name)
+	z := d.zones.Get(name)
+	if z == nil {
+		return fmt.Errorf("zone %q not found", name)
 	}
-	// Kill the zone's processes (all processes with the zone's outer uid, plus
-	// the tracked runsvdir child if it is still around).
-	killByUID(uidMapBase + n - 1)
+	killByUID(uidMapBase + z.UID() - 1)
 	d.mu.Lock()
-	if cmd, ok := d.children[n]; ok {
+	if cmd, ok := d.children[name]; ok {
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
-		delete(d.children, n)
+		delete(d.children, name)
 	}
-	f, had := d.netns[n]
-	delete(d.netns, n)
+	f, had := d.netns[name]
+	delete(d.netns, name)
 	d.mu.Unlock()
 	if had && f != nil {
 		_ = f.Close()
 	}
-	// Delete the veth (peer disappears with the netns).
-	if v, err := netlink.LinkByName(fmt.Sprintf("v%d", n)); err == nil {
+	if v, err := netlink.LinkByName(fmt.Sprintf("v%d", z.ID)); err == nil {
 		_ = netlink.LinkDel(v)
 	}
-	// Remove the compatibility symlink; optionally the zone directory.
-	_ = os.Remove(filepath.Join(zonesRoot, fmt.Sprintf("zone-%03d", n)))
+	_ = os.Remove(filepath.Join(zonesRoot, "zone-"+name))
 	if !keepFiles {
-		_ = os.RemoveAll(zoneDir(n))
+		_ = os.RemoveAll(z.Dir())
 	}
-	logf("zone %d deleted (keepFiles=%v)", n, keepFiles)
+	d.zones.Remove(name)
+	logf("zone %s (id=%d) deleted (keepFiles=%v)", name, z.ID, keepFiles)
 	return nil
 }
 
 // ---------- zone filesystem ----------
 
-func createZoneDir(n int) error {
-	d := zoneDir(n)
-	uid := zoneUID(n)
-	if err := os.MkdirAll(d, 0o755); err != nil {
+func createZoneDir(z *Zone) error {
+	dir := z.Dir()
+	uid := z.UID()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	_ = os.Chmod(d, 0o755)
-	if err := os.Chown(d, uid, uid); err != nil {
+	_ = os.Chmod(dir, 0o755)
+	if err := os.Chown(dir, uid, uid); err != nil {
 		return err
 	}
 	for sub, mode := range map[string]os.FileMode{"tmp": 0o700, "service": 0o755, "logs": 0o755} {
-		p := filepath.Join(d, sub)
+		p := filepath.Join(dir, sub)
 		if err := os.MkdirAll(p, mode); err != nil {
 			return err
 		}
@@ -352,14 +516,14 @@ func createZoneDir(n int) error {
 			return err
 		}
 	}
-	profile := filepath.Join(d, ".profile")
+	profile := filepath.Join(dir, ".profile")
 	if _, err := os.Stat(profile); os.IsNotExist(err) {
 		if err := os.WriteFile(profile, []byte("[ -f \"$HOME/.bashrc\" ] && . \"$HOME/.bashrc\"\n"), 0o644); err != nil {
 			return err
 		}
 		_ = os.Chown(profile, uid, uid)
 	}
-	bashrc := filepath.Join(d, ".bashrc")
+	bashrc := filepath.Join(dir, ".bashrc")
 	if _, err := os.Stat(bashrc); os.IsNotExist(err) {
 		content := "export PATH=\"$HOME/.nix-profile/bin:$HOME/bin:" + zoneEnvPath + "\"\n"
 		if p := proxyURL(); p != "" {
@@ -374,76 +538,51 @@ func createZoneDir(n int) error {
 		}
 		_ = os.Chown(bashrc, uid, uid)
 	}
-	ensureZoneLinks(n)
 	return nil
-}
-
-func ensureZoneLinks(n int) {
-	home := zoneDir(n)
-	compat := filepath.Join(zonesRoot, fmt.Sprintf("zone-%03d", n))
-	_ = os.MkdirAll("/home", 0o755)
-	if fi, err := os.Lstat(home); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		_ = os.Remove(home)
-	}
-	if fi, err := os.Lstat(compat); err == nil {
-		if fi.Mode()&os.ModeSymlink != 0 {
-			if tgt, _ := os.Readlink(compat); tgt != home {
-				_ = os.Remove(compat)
-				_ = os.Symlink(home, compat)
-			}
-			return
-		}
-		// Old real directory at /root/zones/zone-NNN: migrate its contents.
-		_ = os.MkdirAll(home, 0o755)
-		entries, _ := os.ReadDir(compat)
-		for _, e := range entries {
-			src := filepath.Join(compat, e.Name())
-			dst := filepath.Join(home, e.Name())
-			if _, err := os.Lstat(dst); err == nil {
-				continue
-			}
-			_ = os.Rename(src, dst)
-		}
-		if rest, _ := os.ReadDir(compat); len(rest) == 0 {
-			_ = os.Remove(compat)
-			_ = os.Symlink(home, compat)
-		}
-		return
-	}
-	if _, err := os.Lstat(compat); os.IsNotExist(err) {
-		_ = os.Symlink(home, compat)
-	}
 }
 
 // ---------- spawn zone process through ourselves ----------
 
-func (d *Daemon) zoneCmd(n int, cwd string, argv []string) (*exec.Cmd, error) {
-	if err := d.ensureZoneNet(n); err != nil {
+func zoneEnv(z *Zone) []string {
+	dir := z.Dir()
+	domain := zoneDomain()
+	env := []string{
+		"HOME=" + dir,
+		"PATH=" + zoneEnvPath,
+		"TERM=" + getenvDefault("TERM", "xterm-256color"),
+		"NIX_REMOTE=daemon",
+		"TMPDIR=" + filepath.Join(dir, "tmp"),
+		"ZONE_NAME=" + z.Name,
+		"ZONE_DOMAIN=" + domain,
+		"ZONE_FQDN=" + z.Name + "." + domain,
+	}
+	if p := proxyURL(); p != "" {
+		env = append(env, "http_proxy="+p, "https_proxy="+p, "no_proxy="+getenvDefault("ZONE_NO_PROXY", defaultNoProxy))
+	}
+	return env
+}
+
+func (d *Daemon) zoneCmd(z *Zone, cwd string, argv []string) (*exec.Cmd, error) {
+	if err := d.ensureZoneNet(z); err != nil {
 		return nil, err
 	}
-	f, err := d.ensureZoneNetns(n)
+	f, err := d.ensureZoneNetns(z)
 	if err != nil {
 		return nil, err
 	}
-	args := []string{"__zone-exec", "--zone", zoneDir(n), "--cwd", cwd,
-		"--uid", strconv.Itoa(zoneUID(n)), "--gid", strconv.Itoa(zoneUID(n)),
+	args := []string{"__zone-exec", "--zone", z.Dir(), "--cwd", cwd,
+		"--uid", strconv.Itoa(z.UID()), "--gid", strconv.Itoa(z.UID()),
 		"--netfd", "3", "--"}
 	args = append(args, argv...)
 	cmd := exec.Command(d.exe, args...)
-	cmd.Env = zoneEnv(n)
-	cmd.ExtraFiles = []*os.File{f} // becomes fd 3 in the child
+	cmd.Env = zoneEnv(z)
+	cmd.ExtraFiles = []*os.File{f}
 	return cmd, nil
 }
 
-type execResult struct {
-	RC     int    `json:"rc"`
-	Stdout string `json:"stdout"`
-	Stderr string `json:"stderr"`
-}
-
-func (d *Daemon) execInZone(n int, cwd string, argv []string, timeout time.Duration, stdout, stderr io.Writer) (int, error) {
+func (d *Daemon) execInZone(z *Zone, cwd string, argv []string, timeout time.Duration, stdout, stderr io.Writer) (int, error) {
 	if cwd == "" {
-		cwd = zoneDir(n)
+		cwd = z.Dir()
 	}
 	ctx := context.Background()
 	var cancel context.CancelFunc
@@ -451,7 +590,7 @@ func (d *Daemon) execInZone(n int, cwd string, argv []string, timeout time.Durat
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
-	cmd, err := d.zoneCmd(n, cwd, argv)
+	cmd, err := d.zoneCmd(z, cwd, argv)
 	if err != nil {
 		return 1, err
 	}
@@ -515,8 +654,6 @@ func killByUID(uid int) {
 }
 
 // killZoneProcesses kills every process whose outer uid is in the zone range.
-// Zone processes always run as uid 20001..20NNN (inside the holder userns they
-// appear as 1..N).
 func killZoneProcesses(max int) {
 	if max <= 0 {
 		max = uidMapCount
@@ -540,8 +677,8 @@ func killZoneProcesses(max int) {
 
 // ---------- per-zone services ----------
 
-func listZoneServices(n int) []string {
-	sd := zoneSvcDir(n)
+func listZoneServices(z *Zone) []string {
+	sd := z.SvcDir()
 	entries, err := os.ReadDir(sd)
 	if err != nil {
 		return nil
@@ -560,24 +697,24 @@ func listZoneServices(n int) []string {
 	return out
 }
 
-func (d *Daemon) ensureZoneServices(n int) {
-	names := listZoneServices(n)
+func (d *Daemon) ensureZoneServices(z *Zone) {
+	names := listZoneServices(z)
 	if len(names) == 0 {
 		return
 	}
 	d.mu.Lock()
-	if _, ok := d.children[n]; ok {
+	if _, ok := d.children[z.Name]; ok {
 		d.mu.Unlock()
 		return
 	}
 	d.mu.Unlock()
 
-	cmd, err := d.zoneCmd(n, zoneDir(n), []string{"runsvdir", "-P", zoneSvcDir(n)})
+	cmd, err := d.zoneCmd(z, z.Dir(), []string{"runsvdir", "-P", z.SvcDir()})
 	if err != nil {
-		logf("WARN: zone %d: runsvdir cmd: %v", n, err)
+		logf("WARN: zone %s: runsvdir cmd: %v", z.Name, err)
 		return
 	}
-	logPath := filepath.Join(zoneLogsDir(n), "runsvdir.log")
+	logPath := filepath.Join(z.LogsDir(), "runsvdir.log")
 	lf, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err == nil {
 		cmd.Stdout = lf
@@ -585,18 +722,18 @@ func (d *Daemon) ensureZoneServices(n int) {
 		defer lf.Close()
 	}
 	if err := cmd.Start(); err != nil {
-		logf("WARN: zone %d: runsvdir start: %v", n, err)
+		logf("WARN: zone %s: runsvdir start: %v", z.Name, err)
 		return
 	}
 	d.mu.Lock()
-	d.children[n] = cmd
+	d.children[z.Name] = cmd
 	d.mu.Unlock()
-	logf("zone %d: runsvdir started pid=%d services=%v", n, cmd.Process.Pid, names)
+	logf("zone %s: runsvdir started pid=%d services=%v", z.Name, cmd.Process.Pid, names)
 	go func() {
 		_ = cmd.Wait()
 		d.mu.Lock()
-		if d.children[n] == cmd {
-			delete(d.children, n)
+		if d.children[z.Name] == cmd {
+			delete(d.children, z.Name)
 		}
 		d.mu.Unlock()
 	}()
@@ -604,19 +741,25 @@ func (d *Daemon) ensureZoneServices(n int) {
 
 // ---------- zone setup ----------
 
-func (d *Daemon) addZone(n int) error {
-	if err := d.ensureZoneNet(n); err != nil {
-		return err
+func (d *Daemon) addZone(name string) (*Zone, error) {
+	z, err := d.zones.Register(name)
+	if err != nil {
+		return nil, err
 	}
-	if err := createZoneDir(n); err != nil {
-		return err
+	if err := d.ensureZoneNet(z); err != nil {
+		return nil, err
+	}
+	if err := createZoneDir(z); err != nil {
+		return nil, err
 	}
 	if os.Getenv("ZONE_NO_SVC") == "" {
-		d.ensureZoneServices(n)
+		d.ensureZoneServices(z)
 	}
-	return nil
+	return z, nil
 }
 
+// startAll creates (or re-adopts) the default zones zone001..zoneNNN and starts
+// their services. Names already registered are reused.
 func (d *Daemon) startAll(count int) error {
 	if err := d.setupBridge(); err != nil {
 		return err
@@ -624,19 +767,27 @@ func (d *Daemon) startAll(count int) error {
 	if err := d.setupUplink(); err != nil {
 		return err
 	}
+	var names []string
 	for i := 1; i <= count; i++ {
-		if err := d.addZone(i); err != nil {
-			logf("WARN: setup zone %d failed: %v", i, err)
+		names = append(names, fmt.Sprintf("zone%03d", i))
+	}
+	for _, name := range names {
+		if _, err := d.addZone(name); err != nil {
+			logf("WARN: setup zone %s failed: %v", name, err)
 		}
 	}
 	// Second pass for any zone that failed on the first attempt.
-	for i := 1; i <= count; i++ {
+	for _, name := range names {
+		z := d.zones.Get(name)
+		if z == nil {
+			continue
+		}
 		d.mu.Lock()
-		_, ok := d.netns[i]
+		_, ok := d.netns[z.Name]
 		d.mu.Unlock()
 		if !ok {
-			if err := d.addZone(i); err != nil {
-				logf("WARN: retry zone %d failed: %v", i, err)
+			if _, err := d.addZone(name); err != nil {
+				logf("WARN: retry zone %s failed: %v", name, err)
 			}
 		}
 	}
@@ -647,9 +798,8 @@ func (d *Daemon) startAll(count int) error {
 
 type apiRequest struct {
 	Op        string   `json:"op"`
-	Zone      int      `json:"zone"`
+	Zone      string   `json:"zone"`
 	Count     int      `json:"count"`
-	Total     int      `json:"total"`
 	Cmd       []string `json:"cmd"`
 	Cwd       string   `json:"cwd"`
 	Name      string   `json:"name"`
@@ -676,6 +826,9 @@ type apiResponse struct {
 	Path     string           `json:"path,omitempty"`
 	Lines    []string         `json:"lines,omitempty"`
 	Action   string           `json:"action,omitempty"`
+	Names    []string         `json:"names,omitempty"`
+	ID       int              `json:"id,omitempty"`
+	IP       string           `json:"ip,omitempty"`
 }
 
 func (d *Daemon) serveSocket() error {
@@ -719,6 +872,15 @@ func writeJSON(c net.Conn, v any) {
 	_, _ = c.Write(b)
 }
 
+func (d *Daemon) requireZone(c net.Conn, name string) *Zone {
+	z := d.zones.Get(name)
+	if z == nil {
+		writeJSON(c, apiResponse{OK: false, Error: fmt.Sprintf("zone %q not found (create with: zone-daemon add %s)", name, name)})
+		return nil
+	}
+	return z
+}
+
 func (d *Daemon) handleClient(c net.Conn) {
 	defer c.Close()
 	req, br, err := readInitialJSON(c)
@@ -729,20 +891,27 @@ func (d *Daemon) handleClient(c net.Conn) {
 	case "ping":
 		writeJSON(c, apiResponse{OK: true, PID: os.Getpid()})
 	case "status":
-		d.mu.Lock()
-		nz := len(d.netns)
-		d.mu.Unlock()
-		writeJSON(c, apiResponse{OK: true, Zones: nz, Keepers: nz})
+		var names []string
+		for _, z := range d.zones.List() {
+			names = append(names, z.Name+":"+z.IP())
+		}
+		n := d.zones.Count()
+		writeJSON(c, apiResponse{OK: true, Zones: n, Keepers: n, Names: names})
+	case "list":
+		var names []string
+		for _, z := range d.zones.List() {
+			names = append(names, fmt.Sprintf("%s\t%d\t%s", z.Name, z.ID, z.IP()))
+		}
+		writeJSON(c, apiResponse{OK: true, Names: names})
 	case "add":
-		n := req.Zone
-		if err := d.addZone(n); err != nil {
+		z, err := d.addZone(req.Zone)
+		if err != nil {
 			writeJSON(c, apiResponse{OK: false, Error: err.Error()})
 			return
 		}
-		writeJSON(c, apiResponse{OK: true})
+		writeJSON(c, apiResponse{OK: true, Count: z.ID, IP: z.IP()})
 	case "del":
-		n := req.Zone
-		if err := d.deleteZone(n, req.KeepFiles); err != nil {
+		if err := d.deleteZone(req.Zone, req.KeepFiles); err != nil {
 			writeJSON(c, apiResponse{OK: false, Error: err.Error()})
 			return
 		}
@@ -756,7 +925,6 @@ func (d *Daemon) handleClient(c net.Conn) {
 			writeJSON(c, apiResponse{OK: false, Error: err.Error()})
 			return
 		}
-		d.count = count
 		writeJSON(c, apiResponse{OK: true, Count: count})
 	case "debug":
 		cmd := req.Cmd
@@ -779,32 +947,46 @@ func (d *Daemon) handleClient(c net.Conn) {
 	case "enter":
 		d.apiEnter(c, br, req)
 	case "svc_list":
-		writeJSON(c, d.svcList(req.Zone))
+		z := d.requireZone(c, req.Zone)
+		if z != nil {
+			writeJSON(c, d.svcList(z))
+		}
 	case "svc_add":
-		writeJSON(c, d.svcAdd(req.Zone, req.Name, req.Cmd))
+		z := d.requireZone(c, req.Zone)
+		if z != nil {
+			writeJSON(c, d.svcAdd(z, req.Name, req.Cmd))
+		}
 	case "svc_del":
-		writeJSON(c, d.svcDel(req.Zone, req.Name))
+		z := d.requireZone(c, req.Zone)
+		if z != nil {
+			writeJSON(c, d.svcDel(z, req.Name))
+		}
 	case "svc_ctl":
-		writeJSON(c, d.svcCtl(req.Zone, req.Name, req.Action))
+		z := d.requireZone(c, req.Zone)
+		if z != nil {
+			writeJSON(c, d.svcCtl(z, req.Name, req.Action))
+		}
 	case "svc_logs":
-		writeJSON(c, d.svcLogs(req.Zone, req.Name, req.Lines))
+		z := d.requireZone(c, req.Zone)
+		if z != nil {
+			writeJSON(c, d.svcLogs(z, req.Name, req.Lines))
+		}
 	default:
 		writeJSON(c, apiResponse{OK: false, Error: "unknown op"})
 	}
 }
 
 func (d *Daemon) apiExec(c net.Conn, req *apiRequest) {
-	n := req.Zone
-	if err := createZoneDir(n); err != nil {
-		writeJSON(c, apiResponse{OK: false, Error: err.Error()})
+	z := d.requireZone(c, req.Zone)
+	if z == nil {
 		return
 	}
 	cwd := req.Cwd
 	if cwd == "" {
-		cwd = zoneDir(n)
+		cwd = z.Dir()
 	}
 	var out, errb strings.Builder
-	rc, err := d.execInZone(n, cwd, req.Cmd, 0, &out, &errb)
+	rc, err := d.execInZone(z, cwd, req.Cmd, 0, &out, &errb)
 	if err != nil {
 		writeJSON(c, apiResponse{OK: false, Error: err.Error()})
 		return
@@ -813,12 +995,11 @@ func (d *Daemon) apiExec(c net.Conn, req *apiRequest) {
 }
 
 func (d *Daemon) apiEnter(c net.Conn, br *bufio.Reader, req *apiRequest) {
-	n := req.Zone
-	if err := d.addZone(n); err != nil {
-		writeJSON(c, apiResponse{OK: false, Error: err.Error()})
+	z := d.requireZone(c, req.Zone)
+	if z == nil {
 		return
 	}
-	cmd, err := d.zoneCmd(n, zoneDir(n), []string{"bash", "-l"})
+	cmd, err := d.zoneCmd(z, z.Dir(), []string{"bash", "-l"})
 	if err != nil {
 		return
 	}
@@ -831,7 +1012,7 @@ func (d *Daemon) apiEnter(c net.Conn, br *bufio.Reader, req *apiRequest) {
 	}
 	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: rows, Cols: cols})
 	if err != nil {
-		logf("enter zone %d: pty start: %v", n, err)
+		logf("enter zone %s: pty start: %v", z.Name, err)
 		return
 	}
 	defer func() {
@@ -857,12 +1038,12 @@ func shellQuote(args []string) string {
 	return strings.Join(parts, " ")
 }
 
-func (d *Daemon) svcList(n int) apiResponse {
-	names := listZoneServices(n)
+func (d *Daemon) svcList(z *Zone) apiResponse {
+	names := listZoneServices(z)
 	if len(names) == 0 {
 		return apiResponse{OK: true, Services: []map[string]any{}}
 	}
-	sd := zoneSvcDir(n)
+	sd := z.SvcDir()
 	argv := append([]string{"sv", "status"}, func() []string {
 		var p []string
 		for _, x := range names {
@@ -871,7 +1052,7 @@ func (d *Daemon) svcList(n int) apiResponse {
 		return p
 	}()...)
 	var out, errb strings.Builder
-	_, _ = d.execInZone(n, "", argv, 15*time.Second, &out, &errb)
+	_, _ = d.execInZone(z, "", argv, 15*time.Second, &out, &errb)
 	statusLines := []string{}
 	for _, l := range strings.Split(out.String(), "\n") {
 		if strings.TrimSpace(l) != "" {
@@ -894,18 +1075,18 @@ func (d *Daemon) svcList(n int) apiResponse {
 	return apiResponse{OK: true, Services: res}
 }
 
-func (d *Daemon) svcAdd(n int, name string, cmd []string) apiResponse {
+func (d *Daemon) svcAdd(z *Zone, name string, cmd []string) apiResponse {
 	if !nameRe.MatchString(name) {
 		return apiResponse{OK: false, Error: "invalid service name"}
 	}
 	if len(cmd) == 0 {
 		return apiResponse{OK: false, Error: "empty command"}
 	}
-	if err := createZoneDir(n); err != nil {
+	if err := createZoneDir(z); err != nil {
 		return apiResponse{OK: false, Error: err.Error()}
 	}
-	uid := zoneUID(n)
-	dir := filepath.Join(zoneSvcDir(n), name)
+	uid := z.UID()
+	dir := filepath.Join(z.SvcDir(), name)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return apiResponse{OK: false, Error: err.Error()}
 	}
@@ -918,36 +1099,36 @@ func (d *Daemon) svcAdd(n int, name string, cmd []string) apiResponse {
 	}
 	_ = os.Chmod(runPath, 0o755)
 	_ = os.Chown(runPath, uid, uid)
-	d.ensureZoneServices(n)
+	d.ensureZoneServices(z)
 	runsvdir := 0
 	d.mu.Lock()
-	if c, ok := d.children[n]; ok && c.Process != nil {
+	if c, ok := d.children[z.Name]; ok && c.Process != nil {
 		runsvdir = c.Process.Pid
 	}
 	d.mu.Unlock()
 	return apiResponse{OK: true, Service: name, Runsvdir: runsvdir, Path: dir}
 }
 
-func (d *Daemon) svcDel(n int, name string) apiResponse {
+func (d *Daemon) svcDel(z *Zone, name string) apiResponse {
 	if !nameRe.MatchString(name) {
 		return apiResponse{OK: false, Error: "invalid service name"}
 	}
-	dir := filepath.Join(zoneSvcDir(n), name)
+	dir := filepath.Join(z.SvcDir(), name)
 	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
 		return apiResponse{OK: false, Error: "not found"}
 	}
-	_, _ = d.execInZone(n, "", []string{"sv", "-w", "3", "down", dir}, 10*time.Second, io.Discard, io.Discard)
+	_, _ = d.execInZone(z, "", []string{"sv", "-w", "3", "down", dir}, 10*time.Second, io.Discard, io.Discard)
 	if err := os.RemoveAll(dir); err != nil {
 		return apiResponse{OK: false, Error: err.Error()}
 	}
 	return apiResponse{OK: true}
 }
 
-func (d *Daemon) svcCtl(n int, name, action string) apiResponse {
+func (d *Daemon) svcCtl(z *Zone, name, action string) apiResponse {
 	if !nameRe.MatchString(name) {
 		return apiResponse{OK: false, Error: "invalid service name"}
 	}
-	dir := filepath.Join(zoneSvcDir(n), name)
+	dir := filepath.Join(z.SvcDir(), name)
 	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
 		return apiResponse{OK: false, Error: "not found"}
 	}
@@ -956,27 +1137,27 @@ func (d *Daemon) svcCtl(n int, name, action string) apiResponse {
 	case "enable", "disable":
 		if action == "disable" {
 			_ = os.WriteFile(down, nil, 0o644)
-			_ = os.Chown(down, zoneUID(n), zoneUID(n))
-			_, _ = d.execInZone(n, "", []string{"sv", "-w", "3", "down", dir}, 10*time.Second, io.Discard, io.Discard)
+			_ = os.Chown(down, z.UID(), z.UID())
+			_, _ = d.execInZone(z, "", []string{"sv", "-w", "3", "down", dir}, 10*time.Second, io.Discard, io.Discard)
 		} else {
 			_ = os.Remove(down)
-			_, _ = d.execInZone(n, "", []string{"sv", "up", dir}, 10*time.Second, io.Discard, io.Discard)
+			_, _ = d.execInZone(z, "", []string{"sv", "up", dir}, 10*time.Second, io.Discard, io.Discard)
 		}
 		return apiResponse{OK: true, Action: action}
 	case "start", "stop", "restart", "status", "up", "down", "once", "term", "hup":
 		var out, errb strings.Builder
-		rc, _ := d.execInZone(n, "", []string{"sv", "-w", "5", action, dir}, 15*time.Second, &out, &errb)
+		rc, _ := d.execInZone(z, "", []string{"sv", "-w", "5", action, dir}, 15*time.Second, &out, &errb)
 		return apiResponse{OK: rc == 0, RC: rc, Stdout: out.String(), Stderr: errb.String()}
 	default:
 		return apiResponse{OK: false, Error: "unsupported action"}
 	}
 }
 
-func (d *Daemon) svcLogs(n int, name string, lines int) apiResponse {
+func (d *Daemon) svcLogs(z *Zone, name string, lines int) apiResponse {
 	if !nameRe.MatchString(name) {
 		return apiResponse{OK: false, Error: "invalid service name"}
 	}
-	p := filepath.Join(zoneLogsDir(n), name+".log")
+	p := filepath.Join(z.LogsDir(), name+".log")
 	data, err := os.ReadFile(p)
 	if err != nil {
 		return apiResponse{OK: false, Error: "no log file " + p}
@@ -997,13 +1178,10 @@ func (d *Daemon) svcLogs(n int, name string, lines int) apiResponse {
 // ---------- holder entry ----------
 
 func holderMain(count int) int {
-	// Bring up loopback of the holder netns (the holder only uses it for its
-	// own gateway/local connections; zones have their own loopback).
 	if lo, err := netlink.LinkByName("lo"); err == nil {
 		_ = netlink.LinkSetUp(lo)
 	}
-	d := newDaemon(count)
-	// Wait for the uplink device to be moved into this netns by the parent.
+	d := newDaemon()
 	var uplinkReady bool
 	for i := 0; i < 300; i++ {
 		if _, err := netlink.LinkByName(uplinkHolder); err == nil {
@@ -1020,30 +1198,27 @@ func holderMain(count int) int {
 		logf("ERROR: startAll: %v", err)
 		return 1
 	}
-	// DNS server on the gateway IP.
 	dnsAddr := os.Getenv("ZONE_DNS_ADDR")
 	if dnsAddr == "" {
 		dnsAddr = bridgeIP + ":53"
 	}
-	d.dns = newDNSServer(dnsAddr, getenvDefault("ZONE_DNS_UPSTREAM", dnsUpstream), bridgeIP)
+	d.dns = newDNSServer(dnsAddr, getenvDefault("ZONE_DNS_UPSTREAM", dnsUpstream), bridgeIP, d.zones.Exists)
 	if err := d.dns.start(); err != nil {
 		logf("ERROR: dns: %v", err)
 		return 1
 	}
-	// Gateway HTTP server (zone -> gateway -> zone service).
 	gwAddr := os.Getenv("ZONE_GW_HTTP")
 	if gwAddr == "" {
 		gwAddr = bridgeIP + ":80"
 	}
-	d.gwHTTP = &http.Server{Addr: gwAddr, Handler: gatewayProxy()}
+	d.gwHTTP = &http.Server{Addr: gwAddr, Handler: d.gatewayProxy()}
 	go func() {
 		if err := d.gwHTTP.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			logf("ERROR: gateway http: %v", err)
 		}
 	}()
-	logf("started %d zones, dns at %s, gateway http at %s", count, dnsAddr, gwAddr)
+	logf("started %d zones (domain .%s), dns at %s, gateway http at %s", d.zones.Count(), zoneDomain(), dnsAddr, gwAddr)
 
-	// Resolve netlink default handle etc. Start the control socket.
 	if err := d.serveSocket(); err != nil {
 		logf("ERROR: socket: %v", err)
 		return 1

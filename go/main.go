@@ -176,8 +176,12 @@ func runSupervisor(count int) int {
 	}()
 
 	// In-pod HTTP front door (old sandbox-caddy).
+	gwTarget := bridgeIP + ":80"
+	if gwAddr := os.Getenv("ZONE_GW_HTTP"); gwAddr != "" {
+		gwTarget = gwAddr
+	}
 	if podHTTPAddr != "-" {
-		podHTTP := &http.Server{Addr: podHTTPAddr, Handler: podProxy(bridgeIP+":80", envOr("ZONE_OPENCODE_UPSTREAM", "127.0.0.1:4096"))}
+		podHTTP := &http.Server{Addr: podHTTPAddr, Handler: podProxy(gwTarget, envOr("ZONE_OPENCODE_UPSTREAM", "127.0.0.1:4096"))}
 		go func() {
 			if err := podHTTP.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 				logf("ERROR: pod http: %v", err)
