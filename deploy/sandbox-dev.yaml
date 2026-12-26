@@ -1,7 +1,11 @@
 # easy-agent-zones 部署参考（sandbox/dev）
-# 需要：PVC dev-nix（workspace-local）、ConfigMap dev-nix-scripts（seed.sh/bootstrap.sh）
-# 首次：seed-nix initContainer 把镜像 /nix 拷到 PVC；entrypoint 把镜像内的 zone-daemon 同步到 /root/zones/bin
-# 并补齐 /etc/service（keepalive / nix-daemon / zone-network）；zone-daemon 内置 DNS / 两个 HTTP 代理 / 网络隔离
+# 镜像由 GitHub Actions 构建并发布到 ghcr：
+#   ghcr.io/easydev-org/easy-agent-zones:latest
+# 需要：PVC dev-nix（workspace-local）、ConfigMap dev-nix-scripts（seed.sh）
+# 首次：seed-nix initContainer 把镜像 /nix 拷到 PVC；entrypoint 把镜像内的 zone-daemon
+# 同步到 /root/zones/bin 并补齐 /etc/service（keepalive / nix-daemon / zone-network）。
+# zone-daemon 内置 DNS / 两个 HTTP 代理 / 网络隔离；私有域名后缀与代理地址通过 PVC 上的
+# /root/zones/config.env（ZONE_SANDBOX_DOMAINS、ZONE_PROXY、ZONE_OPENCODE_UPSTREAM）注入。
 apiVersion: v1
 kind: Pod
 metadata:
@@ -12,10 +16,11 @@ metadata:
 spec:
   runtimeClassName: nvidia
   restartPolicy: Always
+  nodeName: iv-yebxendp8gwh2yokqhjs
   initContainers:
   - name: seed-nix
-    image: nixos/nix:latest
-    imagePullPolicy: IfNotPresent
+    image: ghcr.io/easydev-org/easy-agent-zones:latest
+    imagePullPolicy: Always
     command: ["/bin/sh", "/scripts/seed.sh"]
     volumeMounts:
     - name: nix
@@ -28,8 +33,8 @@ spec:
       readOnly: true
   containers:
   - name: dev
-    image: easy-agent-zones:latest
-    imagePullPolicy: IfNotPresent
+    image: ghcr.io/easydev-org/easy-agent-zones:latest
+    imagePullPolicy: Always
     env:
     - name: HOME
       value: /root

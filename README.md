@@ -71,20 +71,27 @@ runsvdir (PID 1)
 
 ## 构建
 
+镜像由 **GitHub Actions** 上用 Docker 构建并发布到 ghcr（`.github/workflows/image.yml`）：
+
+```
+ghcr.io/easydev-org/easy-agent-zones:latest
+ghcr.io/easydev-org/easy-agent-zones:<git-sha>
+```
+
+推送到 `main`（改动 `Containerfile` / `go/` / `files/` / workflow）或手动触发 `workflow_dispatch` 即自动构建发布。
+本地也可以直接构建：
+
 ```bash
 podman build -t easy-agent-zones:latest -f Containerfile .
-# 或 buildah / kaniko
-# 构建期代理可覆盖：
-podman build --build-arg http_proxy=http://proxy.example:7890 \
-             --build-arg https_proxy=http://proxy.example:7890 \
-             -t easy-agent-zones:latest -f Containerfile .
 ```
 
 镜像内运行期只装 `runit`；`go` 仅在构建期用 `nix shell nixpkgs#go` 编译 `zone-daemon`。
+Containerfile 里不包含任何私有域名/代理地址，构建不需要代理（依赖 Go module proxy 与 nix 缓存）。
 
 ## 运行（k8s）
 
-见 `deploy/sandbox-dev.yaml`：一个 PVC（subPath 挂 `/nix`、`/root`、`/etc/service`、`/home`）+ 一个 pod。
+见 `deploy/sandbox-dev.yaml`：一个 PVC（subPath 挂 `/nix`、`/root`、`/etc/service`、`/home`）+ 一个 pod，
+镜像直接使用 ghcr 上的 `ghcr.io/easydev-org/easy-agent-zones:latest`。
 首次启动时 `seed-nix` initContainer 把镜像里的 `/nix` 拷到 PVC；`entrypoint.sh` 每次启动把镜像内的
 `/root/zones/bin/zone-daemon` 种子同步到 PVC，并补齐 `/etc/service`（keepalive / nix-daemon / zone-network）。
 
