@@ -28,6 +28,8 @@ func main() {
 			return
 		case "__zone-exec":
 			os.Exit(zoneExecMain(args[1:]))
+		case "__fshelper":
+			os.Exit(fsHelperMain())
 		case "__holder":
 			count := defaultZones
 			if len(args) > 1 {

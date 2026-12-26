@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/vishvananda/netlink"
@@ -24,6 +25,7 @@ type Daemon struct {
 	mu       sync.Mutex
 	netns    map[string]*os.File
 	children map[string]*exec.Cmd
+	spawns   map[string]*spawnProc
 	zones    *zoneRegistry
 	dns      *dnsServer
 	gwHTTP   *http.Server
@@ -54,6 +56,14 @@ func (d *Daemon) deleteZone(name string, keepFiles bool) error {
 		cgRemove(z.Name)
 	}
 	killByUID(uidMapBase + z.UID() - 1)
+	d.mu.Lock()
+	for id, sp := range d.spawns {
+		if sp.cmd != nil && sp.cmd.Process != nil {
+			_ = syscall.Kill(-sp.cmd.Process.Pid, syscall.SIGKILL)
+		}
+		delete(d.spawns, id)
+	}
+	d.mu.Unlock()
 	d.mu.Lock()
 	if cmd, ok := d.children[name]; ok {
 		if cmd.Process != nil {

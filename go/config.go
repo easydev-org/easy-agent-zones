@@ -62,6 +62,12 @@ func logf(format string, a ...any) {
 
 const defaultNoProxy = "localhost,127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.svc,.svc.cluster.local"
 
+// zoneLocalPath is the PATH inside a zone: the zone's own nix profile and
+// per-user bin first, then the shared system profiles installed in /nix/store.
+func zoneLocalPath(dir string) string {
+	return filepath.Join(dir, ".nix-profile", "bin") + ":" + filepath.Join(dir, "bin") + ":" + zoneEnvPath
+}
+
 func getenvDefault(k, d string) string {
 	if v := os.Getenv(k); v != "" {
 		return v

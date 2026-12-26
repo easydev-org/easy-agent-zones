@@ -288,7 +288,7 @@ func zoneEnv(z *Zone) []string {
 	domain := zoneDomain()
 	env := []string{
 		"HOME=" + dir,
-		"PATH=" + zoneEnvPath,
+		"PATH=" + zoneLocalPath(dir),
 		"TERM=" + getenvDefault("TERM", "xterm-256color"),
 		"NIX_REMOTE=daemon",
 		"TMPDIR=" + filepath.Join(dir, "tmp"),
