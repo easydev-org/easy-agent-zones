@@ -217,17 +217,22 @@ zone-daemon restart
 | 文件 | 作用 |
 |---|---|
 | `go/main.go` | 入口、parent 进程（holder 启动、uplink veth、SNAT、pod :80 代理、resolv.conf） |
-| `go/config.go` | 配置加载（`config.env`：`ZONE_DOMAIN`、sandbox 域名、代理、opencode 上游） |
-| `go/daemon.go` | holder 进程：br0/veth/netns 管理、zone 目录、服务、Unix socket API、DNS/网关启动 |
+| `go/config.go` | 全局配置常量/默认值 + `config.env` 加载（`ZONE_DOMAIN`、sandbox 域名、代理、opencode 上游） |
+| `go/daemon.go` | `Daemon` 状态、`deleteZone`、holder 入口（启动网络/cgroup/DNS/网关/socket） |
+| `go/zone.go` | `Zone` 模型、`zoneRegistry`（名字↔ID 持久化）、zone 目录创建、`addZone`/`startAll` |
+| `go/net.go` | holder 网络（br0 / uplink / nftables SNAT）与每 zone netns/veth 配置 |
+| `go/zoneexec.go` | 以 `__zone-exec` 方式拉起 zone 进程：`zoneEnv`/`zoneCmd`/`execInZone`、按 uid 清理/杀进程 |
+| `go/exec.go` | `__zone-exec` 内部实现：加入 cgroup → setns → setuid/gid → ambient CAP_NET_BIND_SERVICE → Landlock → exec |
 | `go/netns.go` | 无 keeper 的 netns 创建（`__mknetns` + SCM_RIGHTS fd 回传） |
-| `go/exec.go` | `__zone-exec`：setns → setuid/gid → ambient CAP_NET_BIND_SERVICE → Landlock → exec |
-| `go/nft.go` | nftables SNAT + FORWARD 规则（holder 与 pod netns） |
+| `go/nft.go` | nftables SNAT + FORWARD 规则（holder 与 pod netns，按网段唯一表名） |
 | `go/dns.go` | 内置 DNS 服务器（仅注册的 `<name>.<domain>` / `<name>` → 网关；私有域未注册 NXDOMAIN） |
 | `go/proxy.go` | 内置两个 HTTP 反向代理（pod 前置 + 网关；按名字查注册表路由，拒绝 IP Host） |
-| `go/cgroup.go` | cgroup v2 初始化、per-zone cgroup 创建/限额（memory.max/cpu.max/pids.max）/统计/OOM 观察 |
-| `go/cgsock.go` | holder ↔ supervisor 的 cgroup RPC（Unix socket） |
-| `go/limits.go` | 大小解析/格式化、OOM 事件记录 |
+| `go/cgroup.go` | cgroup v2 初始化、per-zone cgroup 创建/限额（memory.max/cpu.max/pids.max）/统计/OOM 观察、`/proc hidepid=2` |
+| `go/cgsock.go` | holder ↔ supervisor 的 cgroup RPC（Unix socket，root-only） |
+| `go/api.go` | 控制 socket：请求/响应类型、`handleClient`、exec/enter 处理 |
+| `go/svc.go` | 常驻服务：runsvdir 启动、`svc list/add/del/ctl/logs` |
 | `go/client.go` | `zonectl` 客户端 + PTY enter + restart |
+| `go/util.go` | 共享小工具：大小解析/格式化、默认限额、OOM 事件记录 |
 | `go/go.mod` / `go/go.sum` | 依赖：netlink / netns / miekg/dns / nftables / creack/pty / x/sys |
 | `files/entrypoint.sh` | 容器入口：同步种子、修 `/etc/nix/nix.conf`、建 `/lib64` loader、exec runsvdir |
 | `files/service/*/run` | runit 服务：keepalive / nix-daemon / zone-network |

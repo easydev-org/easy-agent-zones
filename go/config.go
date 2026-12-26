@@ -2,14 +2,75 @@ package main
 
 import (
 	"bufio"
+	"fmt"
 	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 )
 
-// loadConfigFile reads simple KEY=VALUE lines (optional quotes) from path and
-// sets environment variables that are not already present. It lets deployments
-// keep private settings (sandbox domain suffixes, proxy URL, ...) outside the
-// repository, e.g. in /root/zones/config.env on the PVC.
+const (
+	defaultZones = 100
+	maxZones     = 1000
+)
+
+var (
+	bridgeName   = envOr("ZONE_BRIDGE", "br0")
+	bridgeIP     = envOr("ZONE_BRIDGE_IP", "10.200.0.1")
+	bridgeMask   = envOr("ZONE_BRIDGE_MASK", "16")
+	zoneSubnet   = envOr("ZONE_SUBNET", "10.200")
+	uplinkHolder = envOr("ZONE_UPLINK_HOLDER", "up-holder")
+	uplinkPod    = envOr("ZONE_UPLINK_POD", "up-pod")
+	uplinkIP     = envOr("ZONE_UPLINK_IP", "10.201.0.2")
+	uplinkPodIP  = envOr("ZONE_UPLINK_POD_IP", "10.201.0.254")
+	uplinkMask   = envOr("ZONE_UPLINK_MASK", "16")
+	uplinkNet    = envOr("ZONE_UPLINK_NET", "10.201")
+	dnsUpstream  = envOr("ZONE_DNS_UPSTREAM", "172.18.0.10")
+
+	uidMapBase  = envInt("ZONE_UIDMAP_BASE", 20001)
+	uidMapCount = envInt("ZONE_UIDMAP_COUNT", maxZones)
+	homeRoot    = envOr("ZONE_HOME_ROOT", "/home")
+	zonesRoot   = envOr("ZONE_ROOT", "/root/zones")
+	runDir      = filepath.Join(zonesRoot, "run")
+	sockPath    = envOr("ZONE_SOCK", filepath.Join(zonesRoot, "run", "zone.sock"))
+	podHTTPAddr = envOr("ZONE_HTTP_ADDR", ":80")
+	resolvPath  = envOr("ZONE_RESOLV", "/etc/resolv.conf")
+	nameRe      = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]*$`)
+	zoneEnvPath = "/nix/var/nix/profiles/zones/bin:/nix/var/nix/profiles/default/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+)
+
+func envOr(k, d string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return d
+}
+
+func envInt(k string, d int) int {
+	if v := os.Getenv(k); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return d
+}
+
+func logf(format string, a ...any) {
+	fmt.Printf("[zone-daemon] "+format+"\n", a...)
+}
+
+const defaultNoProxy = "localhost,127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.svc,.svc.cluster.local"
+
+func getenvDefault(k, d string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return d
+}
+
+// ---------- zone registry ----------
+
 func loadConfigFile(path string) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -28,8 +89,7 @@ func loadConfigFile(path string) {
 			continue
 		}
 		k = strings.TrimSpace(k)
-		v = strings.TrimSpace(v)
-		v = strings.Trim(v, `"'`)
+		v = strings.Trim(strings.TrimSpace(v), `"'`)
 		if k == "" {
 			continue
 		}
@@ -40,8 +100,7 @@ func loadConfigFile(path string) {
 }
 
 // sandboxDomainSuffixes returns the configured public domain suffixes for the
-// sandbox routes, e.g. ZONE_SANDBOX_DOMAINS="example.com,example.org" matches
-// <zone>.sandbox.example.com and <port>--<zone>.sandbox.example.org.
+// sandbox routes (ZONE_SANDBOX_DOMAINS, comma separated).
 func sandboxDomainSuffixes() []string {
 	raw := os.Getenv("ZONE_SANDBOX_DOMAINS")
 	if strings.TrimSpace(raw) == "" {
@@ -60,14 +119,11 @@ func sandboxDomainSuffixes() []string {
 	return out
 }
 
-func proxyURL() string {
-	return os.Getenv("ZONE_PROXY")
-}
+func proxyURL() string { return os.Getenv("ZONE_PROXY") }
 
 // zoneDomain returns the private DNS domain used for zone names (default
-// "zonelocal"). It is deliberately a single-label top-level name not delegated
-// in the IANA root zone, so it cannot collide with real public domains.
-// Do NOT use a name ending in ".local" (reserved for mDNS, RFC 6762).
+// "zonelocal"): a single-label top-level name not delegated in the IANA root
+// zone, so it cannot collide with public domains. Do not use ".local" (mDNS).
 func zoneDomain() string {
 	d := strings.ToLower(strings.Trim(os.Getenv("ZONE_DOMAIN"), " ."))
 	if d == "" {
