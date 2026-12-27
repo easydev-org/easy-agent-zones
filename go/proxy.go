@@ -99,6 +99,7 @@ func newReverseProxy(target string) *httputil.ReverseProxy {
 func podProxy(gateway, opencode string) http.Handler {
 	gw := newReverseProxy(gateway)
 	oc := newReverseProxy(opencode)
+	ag := newReverseProxy(envOr("ZONE_AGENT_HTTP", agentHTTPAddrDefault))
 	domain := zoneDomain()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := r.Host
@@ -117,6 +118,16 @@ func podProxy(gateway, opencode string) http.Handler {
 				continue
 			}
 			prefix := strings.TrimSuffix(h, sb)
+			// agent.<zone>.sandbox.<suffix> -> holder's agent HTTP front door
+			// (Host rewritten to agent.<zone>.<zoneDomain>).
+			if zname, isAgent := strings.CutPrefix(prefix, "agent."); isAgent {
+				if validZoneName(zname) {
+					r.Host = "agent." + zname + "." + domain
+					ag.ServeHTTP(w, r)
+					return
+				}
+				break
+			}
 			name, port, ok := parseZoneHost(prefix)
 			if !ok {
 				break

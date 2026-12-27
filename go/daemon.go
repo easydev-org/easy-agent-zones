@@ -124,6 +124,9 @@ func holderMain(count int) int {
 			logf("ERROR: gateway http: %v", err)
 		}
 	}()
+	if os.Getenv("ZONE_AGENT_HTTP") != "-" {
+		d.startAgentHTTP()
+	}
 	cgEnabled = cgReady()
 	if cgEnabled {
 		// Ensure the cgroup exists (and limits are applied) for every zone loaded
