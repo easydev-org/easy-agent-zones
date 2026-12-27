@@ -67,14 +67,15 @@ func loadOrCreateAgentToken(zone string) (string, error) {
 	return token, nil
 }
 
-// loadAgentToken returns the configured token for a zone, or "" when tokens
-// are not enabled (ZONE_AGENT_TOKEN=off). Default: enabled.
+// loadAgentToken returns the configured token for a zone: a fixed token from
+// zonecode.jsonc, a per-zone token file (auto), or "" when tokens are off.
 func loadAgentToken(zone string) string {
-	if strings.EqualFold(strings.TrimSpace(os.Getenv("ZONE_AGENT_TOKEN")), "off") {
+	mode := agentTokenMode()
+	if strings.EqualFold(mode, "off") {
 		return ""
 	}
-	if v := strings.TrimSpace(os.Getenv("ZONE_AGENT_TOKEN")); v != "" && v != "off" && !strings.EqualFold(v, "auto") {
-		return v
+	if mode != "" {
+		return mode
 	}
 	t, err := loadOrCreateAgentToken(zone)
 	if err != nil {
@@ -377,9 +378,9 @@ func wsWriteFrame(w io.Writer, op byte, payload []byte) error {
 // door. It shares the holder netns (10.200.0.1) so the pod front door can
 // reach it over the zone bridge.
 func (d *Daemon) startAgentHTTP() {
-	addr := os.Getenv("ZONE_AGENT_HTTP")
-	if addr == "" {
-		addr = agentHTTPAddrDefault
+	addr := agentHTTPListenAddr()
+	if addr == "-" {
+		return
 	}
 	srv := &http.Server{Addr: addr, Handler: d.agentHTTPProxy()}
 	go func() {

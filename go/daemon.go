@@ -124,7 +124,7 @@ func holderMain(count int) int {
 			logf("ERROR: gateway http: %v", err)
 		}
 	}()
-	if os.Getenv("ZONE_AGENT_HTTP") != "-" {
+	if agentHTTPListenAddr() != "-" {
 		d.startAgentHTTP()
 	}
 	cgEnabled = cgReady()

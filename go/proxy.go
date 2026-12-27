@@ -99,7 +99,11 @@ func newReverseProxy(target string) *httputil.ReverseProxy {
 func podProxy(gateway, opencode string) http.Handler {
 	gw := newReverseProxy(gateway)
 	oc := newReverseProxy(opencode)
-	ag := newReverseProxy(envOr("ZONE_AGENT_HTTP", agentHTTPAddrDefault))
+	agentHTTP := agentHTTPListenAddr()
+	if agentHTTP == "-" {
+		agentHTTP = agentHTTPAddrDefault
+	}
+	ag := newReverseProxy(agentHTTP)
 	domain := zoneDomain()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := r.Host

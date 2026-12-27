@@ -249,42 +249,28 @@ zonecode 通过 **zone agent** 操作 zone，而不是直连 zone-daemon 的控�
 opencode worker 相同的 worker wire 协议（wire-v3 JSON 消息，4 字节大端长度前缀 + UTF-8 JSON，
 走 Unix socket），所以 zonecode 与 zone-daemon 解耦：zonecode 只需要一个 agent socket。
 
-### 启用
+### 启用（`~/.config/zonecode/zonecode.jsonc`）
 
-默认不启动任何 agent。按部署需要选择：
-
-- `ZONE_AGENT=1`：每个 zone 启动一个 agent（`zone001..zone100`）
-- `ZONE_AGENT=zone001,web`：只为列出的 zone 启动
-- 不设置或为空：不启动 agent，zone 只是普通沙箱
-
-agent socket 位于 `<ZONE_ROOT>/agents/<zone>.sock`（默认 `/root/zones/agents/<zone>.sock`，0600），
-可用 `ZONE_AGENT_DIR` 覆盖目录。zonecode 侧不读环境变量：在
-`~/.config/zonecode/zonecode.jsonc` 的 `zone_agents` 里配置：
+agent 配置全部在 zonecode 的全局配置文件 `~/.config/zonecode/zonecode.jsonc` 的 `zone_agents` 段，
+不使用环境变量（daemon 按需重新读取，修改后新启动的 zone 生效）：
 
 ```jsonc
 {
   "zone_agents": {
-    // 本地 Unix socket 目录（默认 /root/zones/agents）
+    // true = 每个 zone；["zone001", "web"] = 仅列出的 zone；false/缺省 = 不启动 agent
+    "enabled": true,
+    // socket 与 token 文件目录（默认 /root/zones/agents）
     "dir": "/root/zones/agents",
-    // 远程控制面：WebSocket 模板，{zone} 替换为 zone 名
-    // "url": "wss://agent.{zone}.sandbox.10.199.64.20.nip.io",
-    // 逐 zone 覆盖（路径或 wss:// URL）
-    // "agents": { "web": "/srv/web.sock" },
-    // Bearer token；省略时读 <dir>/<zone>.token
-    // "token": "..."
+    // holder 的 HTTP/WebSocket 前端监听地址（默认 10.200.0.1:8080；"-" 关闭）
+    "http": "10.200.0.1:8080",
+    // "auto"（默认，每 zone 一个 <zone>.token 文件）、"off"（关闭校验）或固定 token
+    "token": "auto"
   }
 }
 ```
 
-### HTTP/WebSocket 入口
-
-agent 的 Unix socket 留在 holder 内；holder 另起 HTTP 前端（`10.200.0.1:8080`），pod 前置代理把
-`agent.<zone>.sandbox.<domain>` 重写为 `agent.<zone>.<zoneDomain>` 后转给它：
-
-- 只接受 WebSocket 升级（否则 426）；`Authorization: Bearer <token>` 或 `?token=` 校验每个 zone 的
-  token（`<ZONE_AGENT_DIR>/<zone>.token`，0600，首次自动生成；`ZONE_AGENT_TOKEN=off` 可关校验）。
-- 校验通过后把 WebSocket 二进制帧原样桥接到 zone 内 agent 的 Unix socket（仍是 worker wire 帧）。
-- 这样 zonecode 控制面可以完全跑在 dev pod 之外，只通过域名访问 agent。
+agent socket 位于 `<dir>/<zone>.sock`（0600），token 位于 `<dir>/<zone>.token`（0600，首次自动生成）。
+zonecode 侧在同一个 `zonecode.jsonc` 的 `zone_agents` 里配置 `dir` / `url` / `agents` / `token`。
 
 ### agent 的运行方式
 

@@ -5,47 +5,28 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 )
 
 // ---------- per-zone agent lifecycle (opt-in) ----------
 //
 // A zone only runs a zone agent when the deployment asks for it, because the
-// agent exists solely to serve a zonecode server. Configure with:
+// agent exists solely to serve a zonecode server. Configure in
+// ~/.config/zonecode/zonecode.jsonc under `zone_agents` (see zonecodeconfig.go):
 //
-//   ZONE_AGENT=1            every zone gets an agent
-//   ZONE_AGENT=zone001,web  only these zones get an agent
-//   (unset / empty)         no agents; zones stay plain sandboxes
+//   { "zone_agents": { "enabled": true } }              every zone
+//   { "zone_agents": { "enabled": ["zone001", "web"] } } only listed zones
+//   (absent / false)                                    no agents; plain sandboxes
 //
-// Each agent listens on unix socket <ZONE_ROOT>/agents/<zone>.sock (0600). The
+// Each agent listens on unix socket <dir>/<zone>.sock (0600, dir default
+// /root/zones/agents). The
 // daemon creates and binds the socket, then passes the listener fd into the
 // zone's __zone-exec so the agent never writes outside its home (Landlock).
 // The socket path is stable across restarts; zonecode connects to it as a
 // normal worker-wire endpoint.
 
-func agentSocketDir() string {
-	return envOr("ZONE_AGENT_DIR", filepath.Join(zonesRoot, "agents"))
-}
-
 func agentSocketPath(zone string) string {
 	return filepath.Join(agentSocketDir(), zone+".sock")
-}
-
-func agentEnabledFor(zone string) bool {
-	v := strings.TrimSpace(os.Getenv("ZONE_AGENT"))
-	if v == "" {
-		return false
-	}
-	if v == "1" || v == "true" || v == "all" || v == "*" {
-		return true
-	}
-	for _, name := range strings.Split(v, ",") {
-		if strings.TrimSpace(name) == zone {
-			return true
-		}
-	}
-	return false
 }
 
 // ensureZoneAgent starts the zone's agent if it is enabled and not running.
