@@ -5,9 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 )
@@ -179,50 +177,33 @@ func (r *zoneRegistry) saveLocked() {
 	_ = os.WriteFile(r.statePath, b, 0o644)
 }
 
-// load restores the registry from zones.json and adopts legacy zoneNNN
-// directories found in homeRoot.
-func (r *zoneRegistry) load() {
-	loaded := false
-	if b, err := os.ReadFile(r.statePath); err == nil {
-		var f registryFile
-		if json.Unmarshal(b, &f) == nil {
-			loaded = true
-			for _, z := range f.Zones {
-				if z.ID >= 1 && z.ID <= maxZones && validZoneName(z.Name) && !r.usedIDs[z.ID] {
-					zz := z
-					r.byName[zz.Name] = &zz
-					r.usedIDs[zz.ID] = true
-					if zz.ID >= r.nextID {
-						r.nextID = zz.ID + 1
-					}
-				}
-			}
-		}
+// load restores the registry from zones.json. zones.json is required: without a
+// valid registry file the daemon refuses to start (no implicit zone001..zoneNNN
+// seeding and no adoption of leftover /home/zoneNNN directories).
+func (r *zoneRegistry) load() error {
+	b, err := os.ReadFile(r.statePath)
+	if err != nil {
+		return fmt.Errorf("registry %s is required: %w", r.statePath, err)
 	}
-	// Adopt legacy /home/zoneNNN dirs (name zone001..zoneNNN, id = number).
-	// Only on a first boot (no zones.json yet): once the registry file exists it
-	// is authoritative, so deleting a zone does not let its leftover directory
-	// resurrect it on the next restart.
-	if !loaded {
-		entries, _ := os.ReadDir(homeRoot)
-		legacyRe := regexp.MustCompile(`^zone(\d{1,3})$`)
-		var legacy []int
-		for _, e := range entries {
-			m := legacyRe.FindStringSubmatch(e.Name())
-			if m == nil || !e.IsDir() {
-				continue
-			}
-			n, _ := strconv.Atoi(m[1])
-			if n >= 1 && n <= maxZones && !r.usedIDs[n] && !r.Exists(e.Name()) {
-				legacy = append(legacy, n)
-			}
+	var f registryFile
+	if err := json.Unmarshal(b, &f); err != nil {
+		return fmt.Errorf("registry %s is invalid: %w", r.statePath, err)
+	}
+	if f.Zones == nil {
+		return fmt.Errorf("registry %s is invalid: missing zones list", r.statePath)
+	}
+	for _, z := range f.Zones {
+		if z.ID < 1 || z.ID > maxZones || !validZoneName(z.Name) {
+			return fmt.Errorf("registry %s is invalid: bad zone entry %q (id=%d)", r.statePath, z.Name, z.ID)
 		}
-		sort.Ints(legacy)
-		for _, n := range legacy {
-			name := fmt.Sprintf("zone%03d", n)
-			if r.registerWithID(name, n) != nil {
-				logf("adopted legacy zone %s (id=%d)", name, n)
-			}
+		if r.usedIDs[z.ID] || r.byName[z.Name] != nil {
+			return fmt.Errorf("registry %s is invalid: duplicate zone %q (id=%d)", r.statePath, z.Name, z.ID)
+		}
+		zz := z
+		r.byName[zz.Name] = &zz
+		r.usedIDs[zz.ID] = true
+		if zz.ID >= r.nextID {
+			r.nextID = zz.ID + 1
 		}
 	}
 	// Zones stored without limits (0) inherit the deployment defaults.
@@ -238,7 +219,7 @@ func (r *zoneRegistry) load() {
 			z.PidsMax = dp
 		}
 	}
-	r.saveLocked()
+	return nil
 }
 
 // ---------- zone filesystem ----------

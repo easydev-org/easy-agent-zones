@@ -31,7 +31,7 @@ type Daemon struct {
 	gwHTTP   *http.Server
 }
 
-func newDaemon() *Daemon {
+func newDaemon() (*Daemon, error) {
 	exe, _ := os.Executable()
 	d := &Daemon{
 		exe:      exe,
@@ -41,8 +41,10 @@ func newDaemon() *Daemon {
 		events:   newEventHub(),
 		zones:    newRegistry(),
 	}
-	d.zones.load()
-	return d
+	if err := d.zones.load(); err != nil {
+		return nil, err
+	}
+	return d, nil
 }
 
 // deleteZone removes a zone at runtime: kills its processes, deletes its veth,
@@ -90,7 +92,11 @@ func holderMain(count int) int {
 	if lo, err := netlink.LinkByName("lo"); err == nil {
 		_ = netlink.LinkSetUp(lo)
 	}
-	d := newDaemon()
+	d, err := newDaemon()
+	if err != nil {
+		logf("ERROR: %v", err)
+		return 1
+	}
 	var uplinkReady bool
 	for i := 0; i < 300; i++ {
 		if _, err := netlink.LinkByName(uplinkHolder); err == nil {
@@ -103,15 +109,8 @@ func holderMain(count int) int {
 		logf("ERROR: uplink %s did not appear", uplinkHolder)
 		return 1
 	}
-	// First boot (empty registry) seeds the default zone001..zoneNNN zones;
-	// afterwards zones.json is authoritative and only registered zones start.
-	var err error
-	if d.zones.Count() == 0 {
-		err = d.startAll(count)
-	} else {
-		err = d.startRegistered()
-	}
-	if err != nil {
+	// zones.json is authoritative: only zones registered in it are started.
+	if err := d.startRegistered(); err != nil {
 		logf("ERROR: start zones: %v", err)
 		return 1
 	}
