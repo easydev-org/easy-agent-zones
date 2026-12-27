@@ -231,6 +231,15 @@ func (d *Daemon) startProc(z *Zone, req *procStartRequest) (*httpProc, error) {
 			p.ExitCode = &c
 		}
 		bytesTotal, linesTotal := p.bytes, p.lines
+		if p.Mode == "file" && p.OutputFile != "" {
+			// File mode writes straight to the zone's output file; report its
+			// final size and line count so clients can page it without a stat.
+			if fi, statErr := os.Stat(p.OutputFile); statErr == nil {
+				bytesTotal = fi.Size()
+				linesTotal = countFileLines(p.OutputFile)
+				p.bytes, p.lines = bytesTotal, linesTotal
+			}
+		}
 		p.mu.Unlock()
 		ev := ProcEvent{Zone: z.Name, Proc: p.ID, Type: "proc.exit", Bytes: bytesTotal, Lines: linesTotal}
 		if signal != "" {
@@ -245,6 +254,33 @@ func (d *Daemon) startProc(z *Zone, req *procStartRequest) (*httpProc, error) {
 		time.AfterFunc(10*time.Minute, func() { d.removeProc(p.ID) })
 	}()
 	return p, nil
+}
+
+// countFileLines counts newline bytes in a file (bounded to 64 MiB).
+func countFileLines(path string) int64 {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	buf := make([]byte, 64*1024)
+	var lines int64
+	var total int64
+	for total < 64*1024*1024 {
+		n, rerr := f.Read(buf)
+		if n > 0 {
+			for _, b := range buf[:n] {
+				if b == '\n' {
+					lines++
+				}
+			}
+			total += int64(n)
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	return lines
 }
 
 func (d *Daemon) pumpOutput(p *httpProc, r io.Reader, stream string) {
