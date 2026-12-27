@@ -1,8 +1,21 @@
 # zonecode control plane, deployed separately from the zone sandbox pod.
-# It talks to zone-daemon only over HTTP. No PVC: only the single config file
-# /root/.config/zonecode/zonecode.jsonc is mounted from ConfigMap zonecode-config;
-# zonecode's runtime data (sqlite db, logs, cache) stays in the container's
-# ephemeral filesystem.
+# It talks to zone-daemon only over HTTP. It keeps its own state (sqlite
+# zonecode.db with sessions/messages, logs, repos) under /root/.local/share/zonecode,
+# so that directory is backed by the zonecode-data PVC (otherwise a restart
+# loses every session/history). Only the single config file
+# /root/.config/zonecode/zonecode.jsonc is mounted from ConfigMap zonecode-config.
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: zonecode-data
+  namespace: develop
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: workspace-local
+  resources:
+    requests:
+      storage: 20Gi
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -65,11 +78,16 @@ spec:
               cpu: "8"
               memory: 16Gi
           volumeMounts:
+            - mountPath: /root/.local/share/zonecode
+              name: data
             - mountPath: /root/.config/zonecode/zonecode.jsonc
               subPath: zonecode.jsonc
               name: config
               readOnly: true
       volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: zonecode-data
         - name: config
           configMap:
             name: zonecode-config
