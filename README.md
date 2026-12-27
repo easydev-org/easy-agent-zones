@@ -258,8 +258,33 @@ opencode worker 相同的 worker wire 协议（wire-v3 JSON 消息，4 字节大
 - 不设置或为空：不启动 agent，zone 只是普通沙箱
 
 agent socket 位于 `<ZONE_ROOT>/agents/<zone>.sock`（默认 `/root/zones/agents/<zone>.sock`，0600），
-可用 `ZONE_AGENT_DIR` 覆盖目录。zonecode 通过 `ZONECODE_AGENTS=zone001=/path/a.sock,web=/path/b.sock`
-或 `ZONECODE_AGENT_DIR` 找到 socket。
+可用 `ZONE_AGENT_DIR` 覆盖目录。zonecode 侧不读环境变量：在
+`~/.config/zonecode/zonecode.jsonc` 的 `zone_agents` 里配置：
+
+```jsonc
+{
+  "zone_agents": {
+    // 本地 Unix socket 目录（默认 /root/zones/agents）
+    "dir": "/root/zones/agents",
+    // 远程控制面：WebSocket 模板，{zone} 替换为 zone 名
+    // "url": "wss://agent.{zone}.sandbox.10.199.64.20.nip.io",
+    // 逐 zone 覆盖（路径或 wss:// URL）
+    // "agents": { "web": "/srv/web.sock" },
+    // Bearer token；省略时读 <dir>/<zone>.token
+    // "token": "..."
+  }
+}
+```
+
+### HTTP/WebSocket 入口
+
+agent 的 Unix socket 留在 holder 内；holder 另起 HTTP 前端（`10.200.0.1:8080`），pod 前置代理把
+`agent.<zone>.sandbox.<domain>` 重写为 `agent.<zone>.<zoneDomain>` 后转给它：
+
+- 只接受 WebSocket 升级（否则 426）；`Authorization: Bearer <token>` 或 `?token=` 校验每个 zone 的
+  token（`<ZONE_AGENT_DIR>/<zone>.token`，0600，首次自动生成；`ZONE_AGENT_TOKEN=off` 可关校验）。
+- 校验通过后把 WebSocket 二进制帧原样桥接到 zone 内 agent 的 Unix socket（仍是 worker wire 帧）。
+- 这样 zonecode 控制面可以完全跑在 dev pod 之外，只通过域名访问 agent。
 
 ### agent 的运行方式
 
