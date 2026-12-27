@@ -646,10 +646,11 @@ func (d *Daemon) handleHTTPProc(w http.ResponseWriter, r *http.Request) {
 
 func (d *Daemon) httpProcSignal(w http.ResponseWriter, r *http.Request, p *httpProc) {
 	var req struct {
-		Signal         string `json:"signal"`
-		By             string `json:"by"`
-		Reason         string `json:"reason"`
-		ForceKillAfter string `json:"forceKillAfter"`
+		Signal           string `json:"signal"`
+		By               string `json:"by"`
+		Reason           string `json:"reason"`
+		ForceKillAfter   string `json:"forceKillAfter"`
+		ForceKillAfterMs int64  `json:"forceKillAfterMs"`
 	}
 	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req)
 	by := req.By
@@ -664,16 +665,22 @@ func (d *Daemon) httpProcSignal(w http.ResponseWriter, r *http.Request, p *httpP
 		httpErr(w, 409, err.Error())
 		return
 	}
-	if req.ForceKillAfter != "" {
+	var forceAfter time.Duration
+	if req.ForceKillAfterMs > 0 {
+		forceAfter = time.Duration(req.ForceKillAfterMs) * time.Millisecond
+	} else if req.ForceKillAfter != "" {
 		if dur, err := time.ParseDuration(req.ForceKillAfter); err == nil && dur > 0 {
-			go func() {
-				select {
-				case <-p.done:
-				case <-time.After(dur):
-					_ = d.killProc(p, "SIGKILL", by, "force-kill")
-				}
-			}()
+			forceAfter = dur
 		}
+	}
+	if forceAfter > 0 {
+		go func() {
+			select {
+			case <-p.done:
+			case <-time.After(forceAfter):
+				_ = d.killProc(p, "SIGKILL", by, "force-kill")
+			}
+		}()
 	}
 	writeHTTPJSON(w, 200, map[string]any{"ok": true})
 }
