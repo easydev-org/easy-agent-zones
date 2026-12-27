@@ -231,8 +231,10 @@ zone-daemon restart
 | `go/cgsock.go` | holder ↔ supervisor 的 cgroup RPC（Unix socket，root-only） |
 | `go/api.go` | 控制 socket：请求/响应类型、`handleClient`、exec/enter 处理 |
 | `go/apiwire.go` | 控制 socket 请求结构（zone 管理 op）与信号名辅助 |
-| `go/agent.go` | zone agent：worker wire v3 协议（hello/fs/start/stdin/attach/kill/release），`__agent`（zone 内）与 `agent`（独立）两种入口 |
-| `go/zoneagent.go` | 可选的 per-zone agent 生命周期（`ZONE_AGENT` 开关、socket 创建、`__zone-exec` 启动） |
+| `go/zonecodeconfig.go` | 读取 `~/.config/zonecode/zonecode.jsonc` 的 `zone_daemon` 段 |
+| `go/httpproc.go` | zone-daemon HTTP API：进程表、启动/信号/stdin/wait、SSE 输出流 |
+| `go/httpevents.go` | 进程事件日志（`/root/zones/run/events/<zone>.jsonl`）、订阅与重启对账 |
+| `go/fshelper.go` | `__fshelper`：在 zone 内（uid + Landlock）执行文件操作 |
 | `go/svc.go` | 常驻服务：runsvdir 启动、`svc list/add/del/ctl/logs` |
 | `go/client.go` | `zonectl` 客户端 + PTY enter + restart |
 | `go/util.go` | 共享小工具：大小解析/格式化、默认限额、OOM 事件记录 |
@@ -243,52 +245,53 @@ zone-daemon restart
 | `deploy/sandbox-dev.yaml` | k8s 部署参考 |
 
 
-## zonecode 集成（zone agent，可选）
+## zonecode 集成（zone-daemon HTTP API）
 
-zonecode 通过 **zone agent** 操作 zone，而不是直连 zone-daemon 的控制 socket。agent 使用与原版
-opencode worker 相同的 worker wire 协议（wire-v3 JSON 消息，4 字节大端长度前缀 + UTF-8 JSON，
-走 Unix socket），所以 zonecode 与 zone-daemon 解耦：zonecode 只需要一个 agent socket。
-
-### 启用（`~/.config/zonecode/zonecode.jsonc`）
-
-agent 配置全部在 zonecode 的全局配置文件 `~/.config/zonecode/zonecode.jsonc` 的 `zone_agents` 段，
-不使用环境变量（daemon 按需重新读取，修改后新启动的 zone 生效）：
+zone-daemon 直接通过 HTTP 服务所有 zone（单进程、单 URL），不需要在每个 zone 里跑 agent。
+zonecode 只配置 `~/.config/zonecode/zonecode.jsonc` 的 `zone_daemon`：
 
 ```jsonc
 {
-  "zone_agents": {
-    // true = 每个 zone；["zone001", "web"] = 仅列出的 zone；false/缺省 = 不启动 agent
-    "enabled": true,
-    // socket 与 token 文件目录（默认 /root/zones/agents）
-    "dir": "/root/zones/agents",
-    // holder 的 HTTP/WebSocket 前端监听地址（默认 10.200.0.1:8080；"-" 关闭）
-    "http": "10.200.0.1:8080",
-    // "auto"（默认，每 zone 一个 <zone>.token 文件）、"off"（关闭校验）或固定 token
-    "token": "auto"
+  "zone_daemon": {
+    "url": "http://10.200.0.1:8080",   // 控制面可访问的 daemon 地址
+    "token": "..."                      // 与 daemon 侧配置一致
   }
 }
 ```
 
-agent socket 位于 `<dir>/<zone>.sock`（0600），token 位于 `<dir>/<zone>.token`（0600，首次自动生成）。
-zonecode 侧在同一个 `zonecode.jsonc` 的 `zone_agents` 里配置 `dir` / `url` / `agents` / `token`。
+daemon 侧在同一文件的 `zone_daemon` 里配置监听地址和 token：
 
-### agent 的运行方式
+```jsonc
+{
+  "zone_daemon": {
+    "http": "10.200.0.1:8080",   // "-" 关闭；缺省 10.200.0.1:8080
+    "token": "auto"              // "auto"=首次生成 /root/zones/run/http.token；"off"=不校验；或固定 token
+  }
+}
+```
 
-- **zone 内**：zone-daemon 为启用的 zone 创建并绑定 socket，再把监听 fd 通过 `__zone-exec`
-  传入 zone 内运行 `zone-daemon __agent --root /home/<zone> --listen-fd 4`。agent 与普通 zone 进程
-  一样处于 netns + uid + Landlock + cgroup 内，只能写 `/home/<zone>`。
-- **独立机器（任意 Linux）**：同一个二进制提供 `zone-daemon agent --root <dir> --socket <path>`，
-  以普通用户运行，root 即允许访问的目录（路径会做 realpath 检查，拒绝越界）。
+### 事件模型
 
-### 协议（worker wire v3 子集）
+每个 zone 进程都是 daemon 的子进程（`__zone-exec`：netns + uid + Landlock + cgroup），所以
+`start / killed / exit / failed` 由 daemon 直接产生，写入 `/root/zones/run/events/<zone>.jsonl`
+（带单调 `seq`），同时推给 SSE 订阅者。daemon 重启时会扫日志补写 `proc.killed(daemon-restart)`
+和 `proc.exit(SIGKILL)`，客户端带 `Last-Event-ID` 重连即可补齐。
 
-`hello` / `start` / `stdin` / `attach` / `kill` / `release` / `fs`（`stat|list|read|write|append|remove|mkdir|move`），
-响应为 `hello` / `started` / `output` / `exit` / `failed` / `stdin ack` / `fs`。`start` 支持
-`outputFile`（合并输出直接写文件，`capabilities: ["output-file"]`）。`peer-*` 与 `update`
-返回不支持（zone 间禁止直连）。
+### HTTP 接口（`Authorization: Bearer <token>`）
 
-### 旧的 zone socket API
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/v1/info` | daemon 版本、zone 数 |
+| GET | `/v1/zones` | zone 列表 |
+| GET | `/v1/zones/{zone}` | zone info（home/limits/ip） |
+| POST | `/v1/zones/{zone}/fs` | 文件操作（`__fshelper` 在 zone 内执行） |
+| POST | `/v1/zones/{zone}/procs` | 启动进程：`{argv, cwd, env, mode:"stream"\|"file", outputFile?, stdin?, detach?}` |
+| GET | `/v1/zones/{zone}/procs` | 运行中进程 |
+| GET | `/v1/procs/{id}` | 进程状态 |
+| GET | `/v1/procs/{id}/output?from=` | **SSE 输出流**（`output` / `exit` 事件，断点续传） |
+| GET | `/v1/procs/{id}/wait` | 阻塞到退出 |
+| POST | `/v1/procs/{id}/signal` | 发信号（记录 `proc.killed` 事件；可带 `forceKillAfter`） |
+| POST | `/v1/procs/{id}/stdin` | 写 stdin（base64；`eof:true` 关闭） |
+| GET | `/v1/events?zone=&proc=&since=` | **SSE 生命周期事件流**（回放 + 实时，支持 `Last-Event-ID`） |
 
-控制 socket `/root/zones/run/zone.sock` 仍然只用于 zone 管理
-（`ping / status / list / add / del / limits / exec / enter / svc_*`）。原 zonecode 专用的
-`zone_info / fs / spawn / spawn_to_file / wait / signal` 已移除，由 zone agent 取代。
+zonecode 侧用 `GET /v1/events` 的常驻订阅接收后台进程完成事件（`proc.exit`），不再轮询。
