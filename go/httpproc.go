@@ -480,19 +480,72 @@ func (d *Daemon) handleHTTPInfo(w http.ResponseWriter, r *http.Request) {
 	writeHTTPJSON(w, 200, map[string]any{"ok": true, "zones": d.zones.Count(), "pid": os.Getpid(), "version": "zone-daemon"})
 }
 
+func zoneHTTPInfo(z *Zone) map[string]any {
+	return map[string]any{
+		"name": z.Name, "id": z.ID, "ip": z.IP(), "home": z.Dir(),
+		"memoryMax": z.MemoryMax, "cpuMax": z.CPUMax, "pidsMax": z.PidsMax,
+	}
+}
+
 func (d *Daemon) handleHTTPZones(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
+	switch r.Method {
+	case http.MethodGet:
+		var out []map[string]any
+		for _, z := range d.zones.List() {
+			out = append(out, zoneHTTPInfo(z))
+		}
+		writeHTTPJSON(w, 200, map[string]any{"ok": true, "zones": out})
+	case http.MethodPost:
+		var req struct {
+			Name      string   `json:"name"`
+			MemoryMax *int64   `json:"memoryMax"`
+			CPUMax    *float64 `json:"cpuMax"`
+			PidsMax   *int64   `json:"pidsMax"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+			httpErr(w, 400, "invalid json: "+err.Error())
+			return
+		}
+		name := strings.ToLower(strings.TrimSpace(req.Name))
+		if !validZoneName(name) {
+			httpErr(w, 400, fmt.Sprintf("invalid zone name %q (allowed: lowercase letters, digits, '-'; max 63 chars; no '--')", req.Name))
+			return
+		}
+		if d.zones.Exists(name) {
+			httpErr(w, 409, fmt.Sprintf("zone %q already exists", name))
+			return
+		}
+		z, err := d.addZone(name)
+		if err != nil {
+			httpErr(w, 500, err.Error())
+			return
+		}
+		if req.MemoryMax != nil || req.CPUMax != nil || req.PidsMax != nil {
+			mem, cpu, pids := z.MemoryMax, z.CPUMax, z.PidsMax
+			if req.MemoryMax != nil {
+				mem = *req.MemoryMax
+			}
+			if req.CPUMax != nil {
+				cpu = *req.CPUMax
+			}
+			if req.PidsMax != nil {
+				pids = *req.PidsMax
+			}
+			if err := d.zones.SetLimits(z.Name, mem, cpu, pids); err != nil {
+				httpErr(w, 500, err.Error())
+				return
+			}
+			if cgEnabled {
+				if err := cgApply(z.Name, mem, cpu, pids); err != nil {
+					httpErr(w, 500, "cgroup apply: "+err.Error())
+					return
+				}
+			}
+		}
+		writeHTTPJSON(w, 201, map[string]any{"ok": true, "zone": zoneHTTPInfo(z)})
+	default:
 		httpErr(w, 405, "method not allowed")
-		return
 	}
-	var out []map[string]any
-	for _, z := range d.zones.List() {
-		out = append(out, map[string]any{
-			"name": z.Name, "id": z.ID, "ip": z.IP(), "home": z.Dir(),
-			"memoryMax": z.MemoryMax, "cpuMax": z.CPUMax, "pidsMax": z.PidsMax,
-		})
-	}
-	writeHTTPJSON(w, 200, map[string]any{"ok": true, "zones": out})
 }
 
 // handleHTTPZone dispatches /v1/zones/{zone}[/{sub}...]
