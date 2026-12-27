@@ -117,7 +117,7 @@ Containerfile 里不包含任何私有域名/代理地址，构建不需要代�
 ### zone 命名
 
 zone 的标识是**名字**（不是编号）。名字规则：小写字母、数字、`-`，最长 63 字符，不能包含 `--`（避免与 `<port>--<zone>` 冲突）。
-默认启动时会创建/接管 `zone001` … `zone100` 这 100 个名字；其它任意名字用 `zonectl add <name>` 动态创建。
+**启动时强制要求 `/root/zones/run/zones.json` 存在且合法**（缺失、JSON 非法或条目非法时 zone-daemon 拒绝启动，不会自动创建 `zone001…zone100`，也不会接管 `/home` 下残留的目录）；`zones.json` 是唯一的 zone 注册表，其它名字用 `zonectl add <name>` 动态创建，`zonectl del <name> [--keep-files]` 删除并持久化。
 
 内部会给每个 zone 分配一个从 1 开始的最小可用数字 **ID**，只用于：
 - 外层 uid：`20000 + ID`（zone 内看到的是 uid = ID）
