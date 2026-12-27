@@ -326,6 +326,7 @@ func (d *Daemon) addZone(name string) (*Zone, error) {
 	if os.Getenv("ZONE_NO_SVC") == "" {
 		d.ensureZoneServices(z)
 	}
+	d.ensureZoneAgent(z)
 	return z, nil
 }
 

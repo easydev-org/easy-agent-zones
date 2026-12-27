@@ -230,6 +230,9 @@ zone-daemon restart
 | `go/cgroup.go` | cgroup v2 初始化、per-zone cgroup 创建/限额（memory.max/cpu.max/pids.max）/统计/OOM 观察、`/proc hidepid=2` |
 | `go/cgsock.go` | holder ↔ supervisor 的 cgroup RPC（Unix socket，root-only） |
 | `go/api.go` | 控制 socket：请求/响应类型、`handleClient`、exec/enter 处理 |
+| `go/apiwire.go` | 控制 socket 请求结构（zone 管理 op）与信号名辅助 |
+| `go/agent.go` | zone agent：worker wire v3 协议（hello/fs/start/stdin/attach/kill/release），`__agent`（zone 内）与 `agent`（独立）两种入口 |
+| `go/zoneagent.go` | 可选的 per-zone agent 生命周期（`ZONE_AGENT` 开关、socket 创建、`__zone-exec` 启动） |
 | `go/svc.go` | 常驻服务：runsvdir 启动、`svc list/add/del/ctl/logs` |
 | `go/client.go` | `zonectl` 客户端 + PTY enter + restart |
 | `go/util.go` | 共享小工具：大小解析/格式化、默认限额、OOM 事件记录 |
@@ -240,21 +243,41 @@ zone-daemon restart
 | `deploy/sandbox-dev.yaml` | k8s 部署参考 |
 
 
-## opencode 集成（zone socket API）
+## zonecode 集成（zone agent，可选）
 
-`zone-daemon` 的控制 socket `/root/zones/run/zone.sock`（0600 + `SO_PEERCRED`，仅 root）除原有
-`ping / status / list / add / del / limits / exec / enter / svc_*` 外，还提供 opencode zone provider
-所需的接口（每条请求一行 JSON，响应一行 JSON；`spawn` 为 NDJSON 流）：
+zonecode 通过 **zone agent** 操作 zone，而不是直连 zone-daemon 的控制 socket。agent 使用与原版
+opencode worker 相同的 worker wire 协议（wire-v3 JSON 消息，4 字节大端长度前缀 + UTF-8 JSON，
+走 Unix socket），所以 zonecode 与 zone-daemon 解耦：zonecode 只需要一个 agent socket。
 
-| op | 请求 | 说明 |
-|---|---|---|
-| `zone_info` | `{op:"zone_info",zone}` | 返回 zone 的 `id/ip/home/memory_max/cpu_max/pids_max`；不存在返回 `ok:false` |
-| `fs` | `{op:"fs",fs_op:"read|write|append|stat|list|remove|move|mkdir|realpath",zone,path,...}` | 通过 `__fshelper` 在 zone 内（uid + Landlock）执行；路径必须位于 `/home/<zone>` 内；`data` 为 base64；读支持 `range/offset/length`；错误带 `err_code`（notfound/wrongkind/failed） |
-| `spawn` | `{op:"spawn",zone,cwd,cmd:[...],env?}` | 流式执行：服务端先回 `{"event":"started","pid":N}`，随后 `stdout/stderr`（base64 `data`）、`exit`（`code`/`signal`）或 `error`；客户端可发 `{"op":"stdin","data":...}`、`{"op":"stdin_eof"}`、`{"op":"signal","sig":"SIGTERM"}`；连接断开时服务端终止进程组 |
-| `spawn_to_file` | `{op:"spawn_to_file",zone,cwd,cmd:[...],output_file,env?}` | 在 zone 内执行命令并把合并输出重定向到 zone home 内的文件（`output_file` 必须在 `/home/<zone>` 内），返回 `spawn_id/pid` |
-| `wait` | `{op:"wait",spawn_id}` | 等待并返回 `code`/`rc`/`signal_out`/`output_error` |
-| `signal` | `{op:"signal",spawn_id,signal}` | 向进程组发送信号（TERM/KILL/INT/HUP/…） |
+### 启用
 
-- `cwd` 必须位于 `/home/<zone>` 内且存在；`env` 仅接受白名单变量（`LANG/LC_*/TZ/TERM/COLORTERM/NO_COLOR/HTTP(S)_PROXY/GIT_*` 等），`HOME/PATH/TMPDIR/NIX_REMOTE/ZONE_*` 始终由 zone 决定，不会继承 daemon(root) 的环境。
-- zone 的 `PATH` 为 `$HOME/.nix-profile/bin:$HOME/bin:/nix/var/nix/profiles/zones/bin:/nix/var/nix/profiles/default/bin:...`；镜像已把 `ripgrep` 装入共享的 zones profile（`/nix/store` 共享只读），所以 zone 内 `rg` 可直接用于 opencode 的 grep/glob/fs.find。
-- 内网控制面 socket 只能由 root 连接；opencode server 以 root 运行是预期路径。
+默认不启动任何 agent。按部署需要选择：
+
+- `ZONE_AGENT=1`：每个 zone 启动一个 agent（`zone001..zone100`）
+- `ZONE_AGENT=zone001,web`：只为列出的 zone 启动
+- 不设置或为空：不启动 agent，zone 只是普通沙箱
+
+agent socket 位于 `<ZONE_ROOT>/agents/<zone>.sock`（默认 `/root/zones/agents/<zone>.sock`，0600），
+可用 `ZONE_AGENT_DIR` 覆盖目录。zonecode 通过 `ZONECODE_AGENTS=zone001=/path/a.sock,web=/path/b.sock`
+或 `ZONECODE_AGENT_DIR` 找到 socket。
+
+### agent 的运行方式
+
+- **zone 内**：zone-daemon 为启用的 zone 创建并绑定 socket，再把监听 fd 通过 `__zone-exec`
+  传入 zone 内运行 `zone-daemon __agent --root /home/<zone> --listen-fd 4`。agent 与普通 zone 进程
+  一样处于 netns + uid + Landlock + cgroup 内，只能写 `/home/<zone>`。
+- **独立机器（任意 Linux）**：同一个二进制提供 `zone-daemon agent --root <dir> --socket <path>`，
+  以普通用户运行，root 即允许访问的目录（路径会做 realpath 检查，拒绝越界）。
+
+### 协议（worker wire v3 子集）
+
+`hello` / `start` / `stdin` / `attach` / `kill` / `release` / `fs`（`stat|list|read|write|append|remove|mkdir|move`），
+响应为 `hello` / `started` / `output` / `exit` / `failed` / `stdin ack` / `fs`。`start` 支持
+`outputFile`（合并输出直接写文件，`capabilities: ["output-file"]`）。`peer-*` 与 `update`
+返回不支持（zone 间禁止直连）。
+
+### 旧的 zone socket API
+
+控制 socket `/root/zones/run/zone.sock` 仍然只用于 zone 管理
+（`ping / status / list / add / del / limits / exec / enter / svc_*`）。原 zonecode 专用的
+`zone_info / fs / spawn / spawn_to_file / wait / signal` 已移除，由 zone agent 取代。

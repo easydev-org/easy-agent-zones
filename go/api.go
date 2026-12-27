@@ -42,23 +42,6 @@ type apiResponse struct {
 	Limits   []zoneLimits     `json:"limits,omitempty"`
 	Zone     string           `json:"zone,omitempty"`
 	LastOOM  *oomRecord       `json:"last_oom,omitempty"`
-
-	// fs helper / spawn / zone_info responses
-	ErrCode   string    `json:"err_code,omitempty"`
-	Actual    string    `json:"actual,omitempty"`
-	Info      *fsInfo   `json:"info,omitempty"`
-	Data      []byte    `json:"data,omitempty"`
-	Entries   []fsEntry `json:"entries,omitempty"`
-	SpawnID   string    `json:"spawn_id,omitempty"`
-	Code      *int      `json:"code,omitempty"`
-	SignalOut string    `json:"signal_out,omitempty"`
-	OutputErr string    `json:"output_error,omitempty"`
-	Exited    bool      `json:"exited,omitempty"`
-	Found     bool      `json:"found,omitempty"`
-	Home      string    `json:"home,omitempty"`
-	MemoryMax int64     `json:"memory_max,omitempty"`
-	CPUMax    float64   `json:"cpu_max,omitempty"`
-	PidsMax   int64     `json:"pids_max,omitempty"`
 }
 
 type zoneLimits struct {
@@ -311,18 +294,6 @@ func (d *Daemon) handleClient(c net.Conn) {
 		d.apiExec(c, req)
 	case "enter":
 		d.apiEnter(c, br, req)
-	case "fs":
-		d.apiFs(c, req)
-	case "zone_info":
-		d.apiZoneInfo(c, req)
-	case "spawn_to_file":
-		d.apiSpawnToFile(c, req)
-	case "spawn":
-		d.apiSpawn(c, br, req)
-	case "wait":
-		d.apiWait(c, req)
-	case "signal":
-		d.apiSignal(c, req)
 	case "svc_list":
 		z := d.requireZone(c, req.Zone)
 		if z != nil {
