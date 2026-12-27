@@ -1,0 +1,98 @@
+# zonecode control plane, deployed separately from the zone sandbox pod.
+# It talks to zone-daemon only over HTTP (ZONE_DAEMON_URL), never touches zone
+# files directly. Configure the daemon URL/token in /root/.config/zonecode/zonecode.jsonc
+# (the PVC below) or via the ZONECODE_* env the image reads.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: zonecode-root
+  namespace: develop
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: workspace-local
+  resources:
+    requests:
+      storage: 20Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: zonecode
+  namespace: develop
+  labels:
+    app: zonecode
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: zonecode
+  template:
+    metadata:
+      labels:
+        app: zonecode
+    spec:
+      containers:
+        - name: zonecode
+          image: ghcr.io/silvermelon233/zone-code:latest
+          imagePullPolicy: Always
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -e
+              mkdir -p /root/.config/zonecode
+              export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+              export HOME=/root
+              if [ -n "$ZONECODE_PASSWORD" ]; then export ZONECODE_PASSWORD; fi
+              exec zonecode serve --hostname 0.0.0.0 --port 4096
+          env:
+            - name: HOME
+              value: /root
+            - name: ZONECODE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: zonecode-auth
+                  key: password
+          ports:
+            - name: http
+              containerPort: 4096
+              protocol: TCP
+          readinessProbe:
+            tcpSocket:
+              port: 4096
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: 4096
+            initialDelaySeconds: 30
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              cpu: "8"
+              memory: 16Gi
+          volumeMounts:
+            - mountPath: /root
+              name: root
+      volumes:
+        - name: root
+          persistentVolumeClaim:
+            claimName: zonecode-root
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: zonecode
+  namespace: develop
+spec:
+  selector:
+    app: zonecode
+  ports:
+    - name: http
+      port: 80
+      targetPort: 4096
+      protocol: TCP

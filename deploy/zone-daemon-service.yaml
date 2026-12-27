@@ -1,0 +1,15 @@
+# Exposes the zone-daemon HTTP API (procs / fs / events) of the sandbox/dev pod
+# to other pods (e.g. the zonecode control plane in the develop namespace).
+apiVersion: v1
+kind: Service
+metadata:
+  name: zone-daemon
+  namespace: sandbox
+spec:
+  selector:
+    app: dev
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
