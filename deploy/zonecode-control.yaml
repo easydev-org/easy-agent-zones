@@ -1,17 +1,8 @@
 # zonecode control plane, deployed separately from the zone sandbox pod.
-# It talks to zone-daemon only over HTTP; the daemon URL/token live in
-# /root/.config/zonecode/zonecode.jsonc (ConfigMap zonecode-config).
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: zonecode-root
-  namespace: develop
-spec:
-  accessModes: [ReadWriteOnce]
-  storageClassName: workspace-local
-  resources:
-    requests:
-      storage: 20Gi
+# It talks to zone-daemon only over HTTP. No PVC: only the single config file
+# /root/.config/zonecode/zonecode.jsonc is mounted from ConfigMap zonecode-config;
+# zonecode's runtime data (sqlite db, logs, cache) stays in the container's
+# ephemeral filesystem.
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -74,16 +65,11 @@ spec:
               cpu: "8"
               memory: 16Gi
           volumeMounts:
-            - mountPath: /root
-              name: root
             - mountPath: /root/.config/zonecode/zonecode.jsonc
               subPath: zonecode.jsonc
               name: config
               readOnly: true
       volumes:
-        - name: root
-          persistentVolumeClaim:
-            claimName: zonecode-root
         - name: config
           configMap:
             name: zonecode-config
