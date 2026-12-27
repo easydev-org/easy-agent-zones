@@ -80,8 +80,8 @@ func (d *Daemon) ensureZoneAgent(z *Zone) {
 	}
 
 	cmd, err := d.zoneAgentCmd(z, lnFile)
-	_ = lnFile.Close()
 	if err != nil {
+		_ = lnFile.Close()
 		logf("WARN: zone %s: agent cmd: %v", z.Name, err)
 		_ = os.Remove(sock)
 		return
@@ -93,7 +93,10 @@ func (d *Daemon) ensureZoneAgent(z *Zone) {
 		cmd.Stderr = lf
 		defer lf.Close()
 	}
-	if err := cmd.Start(); err != nil {
+	err = cmd.Start()
+	// Close our copy of the listener only after Start dup'ed it into the child.
+	_ = lnFile.Close()
+	if err != nil {
 		logf("WARN: zone %s: agent start: %v", z.Name, err)
 		_ = os.Remove(sock)
 		return

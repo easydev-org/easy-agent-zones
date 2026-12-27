@@ -997,6 +997,11 @@ func agentMain(args []string) int {
 		fmt.Fprintln(os.Stderr, "zone-agent: invalid listen fd")
 		return 1
 	}
+	// The listening socket is a Unix socket; recover it with FileListener, then
+	// set nonblocking so Go's netpoller can use it (FileListener on a
+	// non-blocking socket from exec.Cmd.ExtraFiles is already blocking, but be
+	// explicit for both entry paths).
+	_ = syscall.SetNonblock(int(f.Fd()), true)
 	ln, err := net.FileListener(f)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "zone-agent: listener:", err)
