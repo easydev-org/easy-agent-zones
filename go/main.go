@@ -197,6 +197,20 @@ func runSupervisor(count int) int {
 		}()
 	}
 
+	// Pod-network listener for zone-daemon's HTTP API (procs/fs/events). The
+	// holder serves it on the zone bridge (10.200.0.1:8080); this forwards it
+	// so a zonecode control plane in another pod can reach it via a Service.
+	if podAPI := envOr("ZONE_DAEMON_POD_HTTP", ":8080"); podAPI != "-" {
+		apiProxy := newReverseProxy(bridgeIP + ":8080")
+		podAPIHTTP := &http.Server{Addr: podAPI, Handler: apiProxy}
+		go func() {
+			if err := podAPIHTTP.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				logf("ERROR: pod zone-daemon api: %v", err)
+			}
+		}()
+		logf("zone-daemon api proxied on pod %s -> %s:8080", podAPI, bridgeIP)
+	}
+
 	// Forward signals and wait for the holder.
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
