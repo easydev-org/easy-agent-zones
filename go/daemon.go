@@ -24,7 +24,8 @@ type Daemon struct {
 	mu       sync.Mutex
 	netns    map[string]*os.File
 	children map[string]*exec.Cmd
-	agents   map[string]*exec.Cmd
+	procs    map[string]*httpProc
+	events   *eventHub
 	zones    *zoneRegistry
 	dns      *dnsServer
 	gwHTTP   *http.Server
@@ -36,7 +37,8 @@ func newDaemon() *Daemon {
 		exe:      exe,
 		netns:    map[string]*os.File{},
 		children: map[string]*exec.Cmd{},
-		agents:   map[string]*exec.Cmd{},
+		procs:    map[string]*httpProc{},
+		events:   newEventHub(),
 		zones:    newRegistry(),
 	}
 	d.zones.load()
@@ -52,10 +54,10 @@ func (d *Daemon) deleteZone(name string, keepFiles bool) error {
 	if z == nil {
 		return fmt.Errorf("zone %q not found", name)
 	}
-	d.stopZoneAgent(name)
 	if cgEnabled {
 		cgRemove(z.Name)
 	}
+	d.killZoneProcs(z.Name, "zone-deleted")
 	killByUID(uidMapBase + z.UID() - 1)
 	d.mu.Lock()
 	if cmd, ok := d.children[name]; ok {
@@ -124,8 +126,10 @@ func holderMain(count int) int {
 			logf("ERROR: gateway http: %v", err)
 		}
 	}()
-	if agentHTTPListenAddr() != "-" {
-		d.startAgentHTTP()
+	d.events.reconcile()
+	d.events.emit(ProcEvent{Zone: "", Type: "daemon.started"})
+	if loadZoneDaemonConfig().HTTP != "-" {
+		d.startHTTPAPI()
 	}
 	cgEnabled = cgReady()
 	if cgEnabled {

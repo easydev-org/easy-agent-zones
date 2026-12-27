@@ -7,31 +7,24 @@ import (
 	"strings"
 )
 
-// ---------- zonecode.jsonc (zone_agents) ----------
+// ---------- zonecode.jsonc (zone_daemon) ----------
 //
-// Zone agent settings live in the global zonecode config file
-// (~/.config/zonecode/zonecode.jsonc) under the `zone_agents` key, not in
-// environment variables:
+// Zonecode and zone-daemon share one configuration file:
+// ~/.config/zonecode/zonecode.jsonc (or zonecode.json), under `zone_daemon`:
 //
 //   {
-//     "zone_agents": {
-//       "enabled": true,                 // true = every zone, or ["zone001", "web"]
-//       "dir": "/root/zones/agents",     // socket + token directory
-//       "http": "10.200.0.1:8080",       // holder HTTP/WS front door ("" = default, "-" = off)
-//       "token": "auto"                  // "auto" (per-zone file), "off", or a fixed token
+//     "zone_daemon": {
+//       "http": "10.200.0.1:8080",   // HTTP API listen address ("-" disables; default 10.200.0.1:8080)
+//       "token": "auto"              // "auto" = token file in run dir, "off" = no auth, or a fixed token
 //     }
 //   }
 //
-// The daemon re-reads this file on demand so edits take effect without a
-// restart (new agents pick up changes on the next zone start).
+// No environment variables are consulted for this (ZONE_DAEMON_HTTP aside, only
+// as a fallback when the file has no `http`).
 
-type zoneAgentsConfig struct {
-	Enabled any               `json:"enabled"`
-	Dir     string            `json:"dir"`
-	HTTP    string            `json:"http"`
-	Token   string            `json:"token"`
-	URL     string            `json:"url"`
-	Agents  map[string]string `json:"agents"`
+type zoneDaemonConfig struct {
+	HTTP  string `json:"http"`
+	Token string `json:"token"`
 }
 
 func zonecodeConfigPath() string {
@@ -96,7 +89,6 @@ func stripJSONC(src string) string {
 		}
 		out.WriteByte(c)
 	}
-	// Remove trailing commas before } or ].
 	raw := out.String()
 	var cleaned strings.Builder
 	inString = false
@@ -133,73 +125,17 @@ func stripJSONC(src string) string {
 	return cleaned.String()
 }
 
-func loadZoneAgentsConfig() zoneAgentsConfig {
+func loadZoneDaemonConfig() zoneDaemonConfig {
 	path := zonecodeConfigPath()
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return zoneAgentsConfig{}
+		return zoneDaemonConfig{}
 	}
 	var doc struct {
-		ZoneAgents *zoneAgentsConfig `json:"zone_agents"`
+		ZoneDaemon *zoneDaemonConfig `json:"zone_daemon"`
 	}
-	if err := json.Unmarshal([]byte(stripJSONC(string(raw))), &doc); err != nil || doc.ZoneAgents == nil {
-		return zoneAgentsConfig{}
+	if err := json.Unmarshal([]byte(stripJSONC(string(raw))), &doc); err != nil || doc.ZoneDaemon == nil {
+		return zoneDaemonConfig{}
 	}
-	return *doc.ZoneAgents
-}
-
-func agentEnabledFor(zone string) bool {
-	cfg := loadZoneAgentsConfig()
-	switch v := cfg.Enabled.(type) {
-	case bool:
-		return v
-	case string:
-		s := strings.TrimSpace(v)
-		if s == "1" || s == "true" || s == "all" || s == "*" {
-			return true
-		}
-		for _, name := range strings.Split(s, ",") {
-			if strings.TrimSpace(name) == zone {
-				return true
-			}
-		}
-		return false
-	case []any:
-		for _, item := range v {
-			if s, ok := item.(string); ok && strings.TrimSpace(s) == zone {
-				return true
-			}
-		}
-		return false
-	default:
-		return false
-	}
-}
-
-func agentSocketDir() string {
-	if dir := strings.TrimSpace(loadZoneAgentsConfig().Dir); dir != "" {
-		return dir
-	}
-	return filepath.Join(zonesRoot, "agents")
-}
-
-func agentHTTPListenAddr() string {
-	cfg := strings.TrimSpace(loadZoneAgentsConfig().HTTP)
-	if cfg == "-" {
-		return "-"
-	}
-	if cfg != "" {
-		return cfg
-	}
-	return agentHTTPAddrDefault
-}
-
-// agentFixedToken returns the configured fixed token, "" for per-zone token
-// files (auto), or "off" to disable authentication.
-func agentTokenMode() string {
-	t := strings.TrimSpace(loadZoneAgentsConfig().Token)
-	if t == "" || strings.EqualFold(t, "auto") {
-		return ""
-	}
-	return t
+	return *doc.ZoneDaemon
 }

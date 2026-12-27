@@ -41,31 +41,6 @@ func (d *Daemon) zoneCmd(z *Zone, cwd string, argv []string, extraEnv ...string)
 	return cmd, nil
 }
 
-// zoneAgentCmd builds the command that runs the zone agent inside the zone
-// (netns, uid, Landlock, cgroup). The agent inherits the listening socket on
-// fd 4 (fd 3 is the netns); the daemon creates the socket so the agent never
-// needs write access outside the zone home.
-func (d *Daemon) zoneAgentCmd(z *Zone, listener *os.File) (*exec.Cmd, error) {
-	if err := d.ensureZoneNet(z); err != nil {
-		return nil, err
-	}
-	f, err := d.ensureZoneNetns(z)
-	if err != nil {
-		return nil, err
-	}
-	args := []string{"__zone-exec", "--zone", z.Dir(), "--cwd", z.Dir(),
-		"--uid", strconv.Itoa(z.UID()), "--gid", strconv.Itoa(z.UID()),
-		"--netfd", "3"}
-	if cgEnabled {
-		args = append(args, "--cgroup", z.Name)
-	}
-	args = append(args, "--", d.exe, "__agent", "--root", z.Dir(), "--listen-fd", "4")
-	cmd := exec.Command(d.exe, args...)
-	cmd.Env = zoneEnv(z)
-	cmd.ExtraFiles = []*os.File{f, listener}
-	return cmd, nil
-}
-
 // zonePath returns the absolute path of p inside the zone and verifies that it
 // (lexically) stays below the zone home. Symlinks are confined by Landlock.
 func zonePath(z *Zone, p string) (string, error) {
@@ -82,6 +57,60 @@ func zonePath(z *Zone, p string) (string, error) {
 	}
 	return p, nil
 }
+
+// zoneEnvOverrides turns a map of caller-supplied env vars into KEY=VALUE
+// entries. Only a whitelist is accepted; HOME/PATH/TMPDIR/NIX_REMOTE and the
+// ZONE_* variables always come from zoneEnv and cannot be overridden.
+func zoneEnvOverrides(z *Zone, env map[string]string) []string {
+	allowed := map[string]bool{
+		"LANG": true, "LC_ALL": true, "LC_CTYPE": true, "TZ": true,
+		"ZONECODE_CLIENT": true, "ZONECODE_TERMINAL": true,
+		"TERM": true, "COLORTERM": true, "NO_COLOR": true,
+		"HTTP_PROXY": true, "HTTPS_PROXY": true, "NO_PROXY": true,
+		"http_proxy": true, "https_proxy": true, "no_proxy": true,
+		"GIT_AUTHOR_NAME": true, "GIT_AUTHOR_EMAIL": true,
+		"GIT_COMMITTER_NAME": true, "GIT_COMMITTER_EMAIL": true,
+	}
+	var out []string
+	for k, v := range env {
+		if allowed[k] && !strings.ContainsAny(v, "\x00\n") {
+			out = append(out, k+"="+v)
+		}
+	}
+	return out
+}
+
+// zoneCwd validates a caller-supplied cwd (defaulting to the zone home).
+func zoneCwd(z *Zone, cwd string) (string, error) {
+	if cwd == "" {
+		return z.Dir(), nil
+	}
+	p, err := zonePath(z, cwd)
+	if err != nil {
+		return "", err
+	}
+	st, err := os.Stat(p)
+	if err != nil {
+		return "", fmt.Errorf("cwd %s: %w", p, err)
+	}
+	if !st.IsDir() {
+		return "", fmt.Errorf("cwd %s is not a directory", p)
+	}
+	return p, nil
+}
+
+// spawnOutputScript mirrors zonecode's execSpawnToFile wrapper: the zone's own
+// sh creates the output directory and redirects merged output into it, then
+// execs the command. Only a failure before the redirection reaches our pipe.
+const spawnOutputScript = `
+out=$1
+shift
+(umask 077 && command -p mkdir -p -- "$(command -p dirname -- "$out")") || exit 1
+mask=$(umask); umask 077; set -C
+exec >"$out" 2>&1
+set +C; umask "$mask"
+exec "$@"
+`
 
 func (d *Daemon) execInZone(z *Zone, cwd string, argv []string, timeout time.Duration, stdout, stderr io.Writer) (int, error) {
 	if cwd == "" {
