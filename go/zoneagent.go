@@ -72,6 +72,9 @@ func (d *Daemon) ensureZoneAgent(z *Zone) {
 		return
 	}
 	_ = os.Chmod(sock, 0o600)
+	// File() returns a dup of the listening fd; closing the listener must not
+	// unlink the socket path the agent keeps serving on.
+	ln.(*net.UnixListener).SetUnlinkOnClose(false)
 	lnFile, err := ln.(*net.UnixListener).File()
 	_ = ln.Close()
 	if err != nil {
