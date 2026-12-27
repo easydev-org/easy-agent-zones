@@ -103,8 +103,16 @@ func holderMain(count int) int {
 		logf("ERROR: uplink %s did not appear", uplinkHolder)
 		return 1
 	}
-	if err := d.startAll(count); err != nil {
-		logf("ERROR: startAll: %v", err)
+	// First boot (empty registry) seeds the default zone001..zoneNNN zones;
+	// afterwards zones.json is authoritative and only registered zones start.
+	var err error
+	if d.zones.Count() == 0 {
+		err = d.startAll(count)
+	} else {
+		err = d.startRegistered()
+	}
+	if err != nil {
+		logf("ERROR: start zones: %v", err)
 		return 1
 	}
 	dnsAddr := os.Getenv("ZONE_DNS_ADDR")

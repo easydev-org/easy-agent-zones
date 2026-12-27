@@ -182,9 +182,11 @@ func (r *zoneRegistry) saveLocked() {
 // load restores the registry from zones.json and adopts legacy zoneNNN
 // directories found in homeRoot.
 func (r *zoneRegistry) load() {
+	loaded := false
 	if b, err := os.ReadFile(r.statePath); err == nil {
 		var f registryFile
 		if json.Unmarshal(b, &f) == nil {
+			loaded = true
 			for _, z := range f.Zones {
 				if z.ID >= 1 && z.ID <= maxZones && validZoneName(z.Name) && !r.usedIDs[z.ID] {
 					zz := z
@@ -198,24 +200,29 @@ func (r *zoneRegistry) load() {
 		}
 	}
 	// Adopt legacy /home/zoneNNN dirs (name zone001..zoneNNN, id = number).
-	entries, _ := os.ReadDir(homeRoot)
-	legacyRe := regexp.MustCompile(`^zone(\d{1,3})$`)
-	var legacy []int
-	for _, e := range entries {
-		m := legacyRe.FindStringSubmatch(e.Name())
-		if m == nil || !e.IsDir() {
-			continue
+	// Only on a first boot (no zones.json yet): once the registry file exists it
+	// is authoritative, so deleting a zone does not let its leftover directory
+	// resurrect it on the next restart.
+	if !loaded {
+		entries, _ := os.ReadDir(homeRoot)
+		legacyRe := regexp.MustCompile(`^zone(\d{1,3})$`)
+		var legacy []int
+		for _, e := range entries {
+			m := legacyRe.FindStringSubmatch(e.Name())
+			if m == nil || !e.IsDir() {
+				continue
+			}
+			n, _ := strconv.Atoi(m[1])
+			if n >= 1 && n <= maxZones && !r.usedIDs[n] && !r.Exists(e.Name()) {
+				legacy = append(legacy, n)
+			}
 		}
-		n, _ := strconv.Atoi(m[1])
-		if n >= 1 && n <= maxZones && !r.usedIDs[n] && !r.Exists(e.Name()) {
-			legacy = append(legacy, n)
-		}
-	}
-	sort.Ints(legacy)
-	for _, n := range legacy {
-		name := fmt.Sprintf("zone%03d", n)
-		if r.registerWithID(name, n) != nil {
-			logf("adopted legacy zone %s (id=%d)", name, n)
+		sort.Ints(legacy)
+		for _, n := range legacy {
+			name := fmt.Sprintf("zone%03d", n)
+			if r.registerWithID(name, n) != nil {
+				logf("adopted legacy zone %s (id=%d)", name, n)
+			}
 		}
 	}
 	// Zones stored without limits (0) inherit the deployment defaults.
@@ -329,18 +336,19 @@ func (d *Daemon) addZone(name string) (*Zone, error) {
 	return z, nil
 }
 
-// startAll creates (or re-adopts) the default zones zone001..zoneNNN and starts
-// their services. Names already registered are reused.
-func (d *Daemon) startAll(count int) error {
+// setupZoneNet brings up the bridge and uplink network shared by all zones.
+func (d *Daemon) setupZoneNet() error {
 	if err := d.setupBridge(); err != nil {
 		return err
 	}
-	if err := d.setupUplink(); err != nil {
+	return d.setupUplink()
+}
+
+// startZones sets up the given zone names and starts their services, retrying
+// any zone that failed on the first pass.
+func (d *Daemon) startZones(names []string) error {
+	if err := d.setupZoneNet(); err != nil {
 		return err
-	}
-	var names []string
-	for i := 1; i <= count; i++ {
-		names = append(names, fmt.Sprintf("zone%03d", i))
 	}
 	for _, name := range names {
 		if _, err := d.addZone(name); err != nil {
@@ -363,4 +371,26 @@ func (d *Daemon) startAll(count int) error {
 		}
 	}
 	return nil
+}
+
+// startAll creates (or re-adopts) the default zones zone001..zoneNNN and starts
+// their services. Names already registered are reused.
+func (d *Daemon) startAll(count int) error {
+	names := make([]string, 0, count)
+	for i := 1; i <= count; i++ {
+		names = append(names, fmt.Sprintf("zone%03d", i))
+	}
+	return d.startZones(names)
+}
+
+// startRegistered starts every zone already in the registry (loaded from
+// zones.json) without creating any extra default zones. This is what the
+// holder runs on startup, so zones deleted at runtime stay deleted.
+func (d *Daemon) startRegistered() error {
+	list := d.zones.List()
+	names := make([]string, 0, len(list))
+	for _, z := range list {
+		names = append(names, z.Name)
+	}
+	return d.startZones(names)
 }
