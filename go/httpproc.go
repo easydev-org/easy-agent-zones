@@ -572,6 +572,8 @@ func (d *Daemon) handleHTTPZone(w http.ResponseWriter, r *http.Request) {
 			"ok": true, "name": z.Name, "id": z.ID, "ip": z.IP(), "home": z.Dir(),
 			"memoryMax": z.MemoryMax, "cpuMax": z.CPUMax, "pidsMax": z.PidsMax,
 		})
+	case sub == "limits" && (r.Method == http.MethodPatch || r.Method == http.MethodPost || r.Method == http.MethodPut):
+		d.httpZoneUpdateLimits(w, r, z)
 	case sub == "fs" && r.Method == http.MethodPost:
 		d.httpZoneFS(w, r, z)
 	case sub == "procs" && r.Method == http.MethodGet:
@@ -583,6 +585,51 @@ func (d *Daemon) handleHTTPZone(w http.ResponseWriter, r *http.Request) {
 	default:
 		httpErr(w, 404, "not found")
 	}
+}
+
+func (d *Daemon) httpZoneUpdateLimits(w http.ResponseWriter, r *http.Request, z *Zone) {
+	var req struct {
+		MemoryMax *int64   `json:"memoryMax"`
+		CPUMax    *float64 `json:"cpuMax"`
+		PidsMax   *int64   `json:"pidsMax"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		httpErr(w, 400, "invalid json: "+err.Error())
+		return
+	}
+	mem, cpu, pids := z.MemoryMax, z.CPUMax, z.PidsMax
+	if req.MemoryMax != nil {
+		if *req.MemoryMax < 0 {
+			httpErr(w, 400, "memoryMax must be >= 0")
+			return
+		}
+		mem = *req.MemoryMax
+	}
+	if req.CPUMax != nil {
+		if *req.CPUMax < 0 {
+			httpErr(w, 400, "cpuMax must be >= 0")
+			return
+		}
+		cpu = *req.CPUMax
+	}
+	if req.PidsMax != nil {
+		if *req.PidsMax < 0 {
+			httpErr(w, 400, "pidsMax must be >= 0")
+			return
+		}
+		pids = *req.PidsMax
+	}
+	if err := d.zones.SetLimits(z.Name, mem, cpu, pids); err != nil {
+		httpErr(w, 500, err.Error())
+		return
+	}
+	if cgEnabled {
+		if err := cgApply(z.Name, mem, cpu, pids); err != nil {
+			httpErr(w, 500, "cgroup apply: "+err.Error())
+			return
+		}
+	}
+	writeHTTPJSON(w, 200, map[string]any{"ok": true, "zone": zoneHTTPInfo(z)})
 }
 
 func (d *Daemon) httpZoneStartProc(w http.ResponseWriter, r *http.Request, z *Zone) {
