@@ -59,23 +59,19 @@ func zonePath(z *Zone, p string) (string, error) {
 }
 
 // zoneEnvOverrides turns a map of caller-supplied env vars into KEY=VALUE
-// entries. Only a whitelist is accepted; HOME/PATH/TMPDIR/NIX_REMOTE and the
-// ZONE_* variables always come from zoneEnv and cannot be overridden.
+// entries. Like the original worker protocol, caller env is applied over the
+// zone's own environment, but the variables that define the zone (HOME, PATH,
+// TMPDIR, NIX_REMOTE, ZONE_*) are reserved and cannot be overridden.
 func zoneEnvOverrides(z *Zone, env map[string]string) []string {
-	allowed := map[string]bool{
-		"LANG": true, "LC_ALL": true, "LC_CTYPE": true, "TZ": true,
-		"ZONECODE_CLIENT": true, "ZONECODE_TERMINAL": true,
-		"TERM": true, "COLORTERM": true, "NO_COLOR": true,
-		"HTTP_PROXY": true, "HTTPS_PROXY": true, "NO_PROXY": true,
-		"http_proxy": true, "https_proxy": true, "no_proxy": true,
-		"GIT_AUTHOR_NAME": true, "GIT_AUTHOR_EMAIL": true,
-		"GIT_COMMITTER_NAME": true, "GIT_COMMITTER_EMAIL": true,
+	reserved := map[string]bool{
+		"HOME": true, "PATH": true, "TMPDIR": true, "NIX_REMOTE": true,
 	}
 	var out []string
 	for k, v := range env {
-		if allowed[k] && !strings.ContainsAny(v, "\x00\n") {
-			out = append(out, k+"="+v)
+		if k == "" || reserved[k] || strings.HasPrefix(k, "ZONE_") || strings.ContainsAny(k, "=\x00\n") || strings.ContainsAny(v, "\x00") {
+			continue
 		}
+		out = append(out, k+"="+v)
 	}
 	return out
 }
