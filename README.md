@@ -277,6 +277,15 @@ daemon 侧在同一文件的 `zone_daemon` 里配置监听地址和 token：
 （带单调 `seq`），同时推给 SSE 订阅者。daemon 重启时会扫日志补写 `proc.killed(daemon-restart)`
 和 `proc.exit(SIGKILL)`，客户端带 `Last-Event-ID` 重连即可补齐。
 
+### 与控制面分离部署
+
+zonecode 控制面可以放在其他命名空间/其他 pod，只通过 zone-daemon 的 HTTP API 通信：
+
+- zone-daemon 在 pod 网络监听 `:8080`（`ZONE_DAEMON_POD_HTTP`，默认 `:8080`，`-` 关闭），转发到 holder 的 `10.200.0.1:8080`。
+- `sandbox` 命名空间创建 `Service zone-daemon`（`deploy/zone-daemon-service.yaml`，8080 -> dev pod 8080）。
+- 注意 `sandbox` 命名空间的 `sandbox-default-deny-ingress` NetworkPolicy 默认拒绝其他命名空间访问；需要放行 `develop` 到 dev pod 8080 的 Ingress（见 `deploy/allow-develop-zone-daemon.yaml`）。
+- `develop` 命名空间部署 `zonecode`（`deploy/zonecode-control.yaml`），`/root/.config/zonecode/zonecode.jsonc` 指向 `http://zone-daemon.sandbox.svc.cluster.local:8080` + token；不再需要跑在 sandbox pod 里。
+
 ### HTTP 接口（`Authorization: Bearer <token>`）
 
 | 方法 | 路径 | 说明 |
