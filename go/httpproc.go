@@ -250,6 +250,7 @@ func (d *Daemon) startProc(z *Zone, req *procStartRequest) (*httpProc, error) {
 		}
 		d.events.emit(ev)
 		close(p.done)
+		notifyOutputEnd(p.ID)
 		// Keep exited processes briefly for late attach/status, then forget.
 		time.AfterFunc(10*time.Minute, func() { d.removeProc(p.ID) })
 	}()
@@ -909,6 +910,21 @@ func (d *Daemon) notifyOutput(procID string, offset int64, stream string, data [
 	}
 }
 
+// notifyOutputEnd wakes every output stream waiting on a proc that exited, so it sends
+// the final exit event instead of hanging until the connection drops.
+func notifyOutputEnd(procID string) {
+	outputHub.mu.Lock()
+	defer outputHub.mu.Unlock()
+	for s := range outputHub.subs[procID] {
+		s.mu.Lock()
+		if !s.gone {
+			s.gone = true
+			close(s.ch)
+		}
+		s.mu.Unlock()
+	}
+}
+
 func subscribeOutput(procID string) *outputSub {
 	s := &outputSub{ch: make(chan outChunk, 512)}
 	outputHub.mu.Lock()
@@ -968,11 +984,6 @@ func (d *Daemon) httpProcOutput(w http.ResponseWriter, r *http.Request, p *httpP
 		}
 	}
 	ended := p.ended
-	state := p.State
-	code := p.ExitCode
-	signal := p.Signal
-	bytesTotal := p.bytes
-	linesTotal := p.lines
 	p.mu.Unlock()
 
 	sendChunk := func(c outChunk) bool {
@@ -994,6 +1005,16 @@ func (d *Daemon) httpProcOutput(w http.ResponseWriter, r *http.Request, p *httpP
 		return true
 	}
 	sendEnd := func() bool {
+		p.mu.Lock()
+		state, code, signal := p.State, p.ExitCode, p.Signal
+		bytesTotal, linesTotal := p.bytes, p.lines
+		if p.Mode == "file" && p.OutputFile != "" {
+			if fi, statErr := os.Stat(p.OutputFile); statErr == nil {
+				bytesTotal = fi.Size()
+				linesTotal = countFileLines(p.OutputFile)
+			}
+		}
+		p.mu.Unlock()
 		ev := map[string]any{"state": state, "bytes": bytesTotal, "lines": linesTotal}
 		if code != nil {
 			ev["code"] = *code
@@ -1034,6 +1055,13 @@ func (d *Daemon) httpProcOutput(w http.ResponseWriter, r *http.Request, p *httpP
 			flusher.Flush()
 		case c, ok := <-sub.ch:
 			if !ok {
+				p.mu.Lock()
+				done := p.ended
+				p.mu.Unlock()
+				if done {
+					sendEnd()
+					return
+				}
 				// Slow-consumer drop: tell the client to reconnect from `last`.
 				_, _ = fmt.Fprintf(w, "event: reset\ndata: {\"from\":%d}\n\n", last)
 				flusher.Flush()
