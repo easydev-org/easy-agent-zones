@@ -21,7 +21,6 @@ type Zone struct {
 	MemoryMax int64   `json:"memory_max,omitempty"` // bytes; 0 = unlimited
 	CPUMax    float64 `json:"cpu_max,omitempty"`    // cores; 0 = unlimited
 	PidsMax   int64   `json:"pids_max,omitempty"`   // processes+threads of zone uid; 0 = unlimited
-	Proxy     string  `json:"proxy,omitempty"`      // optional per-zone HTTP(S) proxy URL
 }
 
 func (z *Zone) UID() int { return z.ID }
@@ -131,24 +130,6 @@ func (r *zoneRegistry) SetLimits(name string, mem int64, cpu float64, pids int64
 	return nil
 }
 
-// SetProxy updates the optional per-zone HTTP proxy URL.
-func (r *zoneRegistry) SetProxy(name, proxy string) error {
-	name = strings.ToLower(name)
-	proxy = strings.TrimSpace(proxy)
-	if err := validateProxyURL(proxy); err != nil {
-		return err
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	z, ok := r.byName[name]
-	if !ok {
-		return fmt.Errorf("zone %q not found", name)
-	}
-	z.Proxy = proxy
-	r.saveLocked()
-	return nil
-}
-
 // registerWithID registers a zone with a fixed ID (used to adopt legacy
 // zoneNNN directories whose uid/IP depend on the number).
 func (r *zoneRegistry) registerWithID(name string, id int) *Zone {
@@ -245,12 +226,47 @@ func (r *zoneRegistry) load() error {
 
 // ---------- zone filesystem ----------
 
-func zoneBashrcPathLine() string {
-	return "export PATH=\"$HOME/.nix-profile/bin:$HOME/bin:" + zoneEnvPath + "\""
+func createZoneDir(z *Zone) error {
+	dir := z.Dir()
+	uid := z.UID()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	_ = os.Chmod(dir, 0o755)
+	if err := os.Chown(dir, uid, uid); err != nil {
+		return err
+	}
+	for sub, mode := range map[string]os.FileMode{"tmp": 0o700, "service": 0o755, "logs": 0o755} {
+		p := filepath.Join(dir, sub)
+		if err := os.MkdirAll(p, mode); err != nil {
+			return err
+		}
+		_ = os.Chmod(p, mode)
+		if err := os.Chown(p, uid, uid); err != nil {
+			return err
+		}
+	}
+	profile := filepath.Join(dir, ".profile")
+	if _, err := os.Stat(profile); os.IsNotExist(err) {
+		if err := os.WriteFile(profile, []byte("[ -f \"$HOME/.bashrc\" ] && . \"$HOME/.bashrc\"\n"), 0o644); err != nil {
+			return err
+		}
+		_ = os.Chown(profile, uid, uid)
+	}
+	bashrc := filepath.Join(dir, ".bashrc")
+	if _, err := os.Stat(bashrc); os.IsNotExist(err) {
+		if err := os.WriteFile(bashrc, []byte(defaultZoneBashrc()), 0o644); err != nil {
+			return err
+		}
+		_ = os.Chown(bashrc, uid, uid)
+	} else {
+		migrateLegacyBashrc(bashrc, uid)
+	}
+	return nil
 }
 
 func defaultZoneBashrc() string {
-	return zoneBashrcPathLine() + "\n" +
+	return "export PATH=\"$HOME/.nix-profile/bin:$HOME/bin:" + zoneEnvPath + "\"\n" +
 		"export NIX_REMOTE=daemon\n" +
 		"export TMPDIR=\"$HOME/tmp\"\n"
 }
@@ -287,43 +303,6 @@ func migrateLegacyBashrc(path string, uid int) {
 	}
 }
 
-func createZoneDir(z *Zone) error {
-	dir := z.Dir()
-	uid := z.UID()
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	_ = os.Chmod(dir, 0o755)
-	if err := os.Chown(dir, uid, uid); err != nil {
-		return err
-	}
-	for sub, mode := range map[string]os.FileMode{"tmp": 0o700, "service": 0o755, "logs": 0o755} {
-		p := filepath.Join(dir, sub)
-		if err := os.MkdirAll(p, mode); err != nil {
-			return err
-		}
-		_ = os.Chmod(p, mode)
-		_ = os.Chown(p, uid, uid)
-	}
-	profile := filepath.Join(dir, ".profile")
-	if _, err := os.Stat(profile); os.IsNotExist(err) {
-		if err := os.WriteFile(profile, []byte("[ -f \"$HOME/.bashrc\" ] && . \"$HOME/.bashrc\"\n"), 0o644); err != nil {
-			return err
-		}
-		_ = os.Chown(profile, uid, uid)
-	}
-	bashrc := filepath.Join(dir, ".bashrc")
-	if _, err := os.Stat(bashrc); os.IsNotExist(err) {
-		if err := os.WriteFile(bashrc, []byte(defaultZoneBashrc()), 0o644); err != nil {
-			return err
-		}
-		_ = os.Chown(bashrc, uid, uid)
-	} else {
-		migrateLegacyBashrc(bashrc, uid)
-	}
-	return nil
-}
-
 func zoneEnv(z *Zone) []string {
 	dir := z.Dir()
 	domain := zoneDomain()
@@ -339,9 +318,6 @@ func zoneEnv(z *Zone) []string {
 		fmt.Sprintf("ZONE_MEMORY_MAX=%d", z.MemoryMax),
 		fmt.Sprintf("ZONE_CPU_MAX=%g", z.CPUMax),
 		fmt.Sprintf("ZONE_PIDS_MAX=%d", z.PidsMax),
-	}
-	if z.Proxy != "" {
-		env = append(env, "http_proxy="+z.Proxy, "https_proxy="+z.Proxy, "no_proxy="+getenvDefault("ZONE_NO_PROXY", defaultNoProxy))
 	}
 	return env
 }

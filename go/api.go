@@ -51,7 +51,6 @@ type zoneLimits struct {
 	MemoryMax int64        `json:"memory_max"`
 	CPUMax    float64      `json:"cpu_max"`
 	PidsMax   int64        `json:"pids_max"`
-	Proxy     string       `json:"proxy,omitempty"`
 	LastOOM   *oomRecord   `json:"last_oom,omitempty"`
 	Stats     *cgroupStats `json:"stats,omitempty"`
 }
@@ -177,7 +176,7 @@ func (d *Daemon) handleClient(c net.Conn) {
 		for _, z := range d.zones.List() {
 			names = append(names, fmt.Sprintf("%s\t%d\t%s", z.Name, z.ID, z.IP()))
 			lims = append(lims, zoneLimits{Name: z.Name, ID: z.ID, IP: z.IP(),
-				MemoryMax: z.MemoryMax, CPUMax: z.CPUMax, PidsMax: z.PidsMax, Proxy: z.Proxy, LastOOM: d.lastOOM(z), Stats: d.zoneStats(z)})
+				MemoryMax: z.MemoryMax, CPUMax: z.CPUMax, PidsMax: z.PidsMax, LastOOM: d.lastOOM(z), Stats: d.zoneStats(z)})
 		}
 		writeJSON(c, apiResponse{OK: true, Names: names, Limits: lims})
 	case "oomlog":
@@ -202,7 +201,7 @@ func (d *Daemon) handleClient(c net.Conn) {
 			var lims []zoneLimits
 			for _, z := range d.zones.List() {
 				lims = append(lims, zoneLimits{Name: z.Name, ID: z.ID, IP: z.IP(),
-					MemoryMax: z.MemoryMax, CPUMax: z.CPUMax, PidsMax: z.PidsMax, Proxy: z.Proxy, LastOOM: d.lastOOM(z), Stats: d.zoneStats(z)})
+					MemoryMax: z.MemoryMax, CPUMax: z.CPUMax, PidsMax: z.PidsMax, LastOOM: d.lastOOM(z), Stats: d.zoneStats(z)})
 			}
 			writeJSON(c, apiResponse{OK: true, Limits: lims})
 			return
@@ -210,12 +209,6 @@ func (d *Daemon) handleClient(c net.Conn) {
 		z := d.requireZone(c, req.Zone)
 		if z == nil {
 			return
-		}
-		if req.HasProxy {
-			if err := d.zones.SetProxy(z.Name, req.Proxy); err != nil {
-				writeJSON(c, apiResponse{OK: false, Error: err.Error()})
-				return
-			}
 		}
 		mem, cpu, pids := z.MemoryMax, z.CPUMax, z.PidsMax
 		if req.HasMem {
@@ -238,7 +231,7 @@ func (d *Daemon) handleClient(c net.Conn) {
 			}
 		}
 		writeJSON(c, apiResponse{OK: true, Limits: []zoneLimits{{Name: z.Name, ID: z.ID, IP: z.IP(),
-			MemoryMax: z.MemoryMax, CPUMax: z.CPUMax, PidsMax: z.PidsMax, Proxy: z.Proxy, LastOOM: d.lastOOM(z), Stats: d.zoneStats(z)}}})
+			MemoryMax: z.MemoryMax, CPUMax: z.CPUMax, PidsMax: z.PidsMax, LastOOM: d.lastOOM(z), Stats: d.zoneStats(z)}}})
 	case "add":
 		z, err := d.addZone(req.Zone)
 		if err != nil {

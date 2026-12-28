@@ -107,7 +107,7 @@ Containerfile 里不包含任何私有域名/代理地址，构建不需要代�
   # /root/zones/config.env
   ZONE_DOMAIN=zonelocal                          # zone 私有域名（默认 zonelocal；勿用 *.local）
   ZONE_SANDBOX_DOMAINS=example.com,example.org   # 允许的 sandbox 公网域名后缀
-  ZONE_PROXY=http://proxy.example:7890           # 可选：nix-daemon 使用的 HTTP 代理（不自动写入 zone）
+  ZONE_PROXY=http://proxy.example:7890           # 可选：仅供 nix-daemon 使用，不会注入 zone
   ZONE_OPENCODE_UPSTREAM=127.0.0.1:4096          # opencode.sandbox.<域名> 的后端
   ```
   未配置 `ZONE_SANDBOX_DOMAINS` 时默认只识别 `*.sandbox.local` 这类占位域名。
@@ -127,8 +127,6 @@ zone 的标识是**名字**（不是编号）。名字规则：小写字母、�
 `zone1`、`zone-001`、`zone2`、`zone-002` 都不会命中。
 
 zone 内环境变量：`ZONE_NAME=<name>`、`ZONE_DOMAIN=<domain>`、`ZONE_FQDN=<name>.<domain>`、`HOME=/home/<name>`。
-
-代理按 zone 单独配置（`zones.json` 的 `proxy` 字段；`zonectl add <name> --proxy URL` 或 `PATCH /v1/zones/{zone}/proxy`），不会从 `ZONE_PROXY` 自动写入每个 zone 的 `.bashrc` 或环境变量。
 
 ### 资源限制（内存 / CPU / 进程数，cgroup v2 真实限制）
 
