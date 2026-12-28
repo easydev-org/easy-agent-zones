@@ -1,8 +1,8 @@
 # easy-agent-zones 部署参考（sandbox/dev）
 # 镜像由 GitHub Actions 构建并发布到 ghcr：
 #   ghcr.io/easydev-org/easy-agent-zones:latest
-# 需要：PVC dev-nix（workspace-local）、ConfigMap dev-nix-scripts（seed.sh）
-# 首次：seed-nix initContainer 把镜像的 Ubuntu 用户态（/usr、/var/lib/dpkg、/var/lib/apt、
+# 需要：PVC dev-ubuntu（workspace-local）、ConfigMap dev-ubuntu-scripts（seed.sh）
+# 首次：seed-ubuntu initContainer 把镜像的 Ubuntu 用户态（/usr、/var/lib/dpkg、/var/lib/apt、
 # /var/cache/apt、/etc/apt、/etc/alternatives）拷到 PVC；entrypoint 把镜像内的
 # zone-daemon 同步到 /root/zones/bin 并补齐 /etc/service（keepalive / zone-network）。
 # 所有 zone 共享 pod 的 Ubuntu 26.04 根用户态，通过 root 侧 apt 助手执行 apt-get/apt，
@@ -25,14 +25,14 @@ spec:
   restartPolicy: Always
   nodeName: iv-yebxendp8gwh2yokqhjs
   initContainers:
-  - name: seed-nix
+  - name: seed-ubuntu
     image: ghcr.io/easydev-org/easy-agent-zones:latest
     imagePullPolicy: Always
     command: ["/bin/sh", "/scripts/seed.sh"]
     volumeMounts:
-    - name: nix
-      mountPath: /mnt/nix
-    - name: nix
+    - name: ubuntu
+      mountPath: /mnt/ubuntu
+    - name: ubuntu
       mountPath: /root
       subPath: root
     - name: scripts
@@ -71,41 +71,41 @@ spec:
     # Shared pod userland and apt state (PVC). /usr is mounted whole so every
     # package installed by the root-side apt helper persists and is shared by
     # all zones; entrypoint and wrappers live under /opt/zones.
-    - name: nix
+    - name: ubuntu
       mountPath: /usr
       subPath: usr
-    - name: nix
+    - name: ubuntu
       mountPath: /var/lib/dpkg
       subPath: var/lib/dpkg
-    - name: nix
+    - name: ubuntu
       mountPath: /var/lib/apt
       subPath: var/lib/apt
-    - name: nix
+    - name: ubuntu
       mountPath: /var/cache/apt
       subPath: var/cache/apt
-    - name: nix
+    - name: ubuntu
       mountPath: /etc/apt
       subPath: etc/apt
-    - name: nix
+    - name: ubuntu
       mountPath: /etc/alternatives
       subPath: etc/alternatives
-    - name: nix
+    - name: ubuntu
       mountPath: /etc/ssl
       subPath: etc/ssl
-    - name: nix
+    - name: ubuntu
       mountPath: /root
       subPath: root
-    - name: nix
+    - name: ubuntu
       mountPath: /etc/service
       subPath: service
-    - name: nix
+    - name: ubuntu
       mountPath: /home
       subPath: home
   volumes:
-  - name: nix
+  - name: ubuntu
     persistentVolumeClaim:
-      claimName: dev-nix
+      claimName: dev-ubuntu
   - name: scripts
     configMap:
-      name: dev-nix-scripts
+      name: dev-ubuntu-scripts
       defaultMode: 493

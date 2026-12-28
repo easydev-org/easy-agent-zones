@@ -94,7 +94,7 @@ Containerfile 里不包含任何私有域名/代理地址，构建不需要代�
 
 见 `deploy/sandbox-dev.yaml`：一个 PVC（subPath 挂 `/usr/*`、`/var/lib/dpkg`、`/var/lib/apt`、`/var/cache/apt`、`/etc/apt`、`/etc/alternatives`、`/root`、`/etc/service`、`/home`）+ 一个 pod，
 镜像直接使用 ghcr 上的 `ghcr.io/easydev-org/easy-agent-zones:latest`。
-首次启动时 `seed-nix` initContainer 把镜像里的 Ubuntu 用户态和 apt 状态拷到 PVC；`entrypoint.sh` 每次启动把镜像内的
+首次启动时 `seed-ubuntu` initContainer 把镜像里的 Ubuntu 用户态和 apt 状态拷到 PVC；`entrypoint.sh` 每次启动把镜像内的
 `/root/zones/bin/zone-daemon` 种子同步到 PVC，并补齐 `/etc/service`（keepalive / zone-network）。
 
 要点：
@@ -231,6 +231,9 @@ zone-daemon restart
 ```
 /home/<name>/             ← zone 真实目录（属主外层 20000+ID）
 ├── .bashrc .profile
+├── ZONEINFO.md           只读环境信息（symlink → /root/zones/ZONEINFO.zone.md，仅管理员在 daemon 侧修改）
+├── README.md             可写的用户使用说明
+├── DEVELOP.md            可写的维护者/开发者指南
 ├── tmp/                  TMPDIR（Landlock 下 /tmp 不可写）
 ├── logs/                 服务日志
 ├── service/<name>/run    runit 服务脚本（runsvdir 自动发现）
@@ -238,6 +241,7 @@ zone-daemon restart
 /root/zones/
 ├── bin/zone-daemon       单一二进制（软链 zonectl / clean-restart）
 ├── config.env            部署私有配置（不入库：ZONE_DOMAIN / ZONE_SANDBOX_DOMAINS / ZONE_PROXY ...）
+├── ZONEINFO.zone.md      所有 zone 共享的只读环境信息源（仅 root 管理员可修改）
 └── run/                  holder.pid / zone.sock / zones.json（名字↔ID 注册表）
 ```
 

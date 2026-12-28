@@ -226,13 +226,20 @@ func (r *zoneRegistry) load() error {
 
 // ---------- zone filesystem ----------
 
-const zoneReadmeName = "README.zone.md"
+const zoneInfoName = "ZONEINFO.zone.md"
+const zoneReadmeName = "README.md"
+const zoneDevelopName = "DEVELOP.md"
 
-// zoneReadmeText is shared by every zone through a symlink, so the content is
-// always identical and stored once.
-const zoneReadmeText = `# Zone 使用说明
+// zoneInfoText is shared by every zone through a symlink, so the content is
+// always identical and stored once. It is read-only inside zones: only the
+// zone-daemon administrator (root on the zone-daemon server) may edit it.
+const zoneInfoText = `# Zone 信息
 
 这是一个隔离的 Zone 工作区。你的所有项目文件、配置、日志和常驻服务都应放在当前 HOME 目录中。
+
+- $HOME/ZONEINFO.md：本文件，Zone 的环境与使用信息（只读，由 zone-daemon 管理员维护；Zone 内不可写，也无法通过控制面 tools 修改）。
+- $HOME/README.md：当前 Zone 的用户使用说明（可读写，供使用者阅读和维护）。
+- $HOME/DEVELOP.md：写给维护者、开发者的开发指南（可读写）。
 
 ## 1. 目录
 
@@ -241,8 +248,9 @@ const zoneReadmeText = `# Zone 使用说明
 - $HOME/service：常驻服务目录，由 runit 管理。
 - $HOME/logs：服务和进程日志目录。
 - $HOME/bin：个人可执行文件目录，已在 PATH 中。
-- $HOME/README.md：本说明文件（只读，禁止修改；通过控制面 tools 无法写入）。
-- $HOME/DEVELOP.md：写给维护者、开发者的开发指南，可读可写。
+- $HOME/ZONEINFO.md：本说明文件（只读，禁止修改；通过控制面 tools 无法写入）。
+- $HOME/README.md：用户使用说明（可读写）。
+- $HOME/DEVELOP.md：写给维护者、开发者的开发指南（可读写）。
 
 不要把重要文件写到 $HOME 之外。Zone 只能写入自己的 $HOME。
 
@@ -348,18 +356,41 @@ Zone 内已提供 runsvdir、runsv、sv 等 runit 工具，不需要自行安装
 5. 服务日志是否在 $HOME/logs 中。
 `
 
-func ensureZoneReadme(z *Zone) error {
-	shared := filepath.Join(zonesRoot, zoneReadmeName)
+const zoneReadmeText = `# README.md
+
+这是当前 Zone 的用户使用说明（可读写）。你可以在这里记录当前 Zone 的项目、常用命令和使用方式。
+
+- Zone 的环境、权限、网络、常驻服务、apt、资源限制和工具链信息见 ZONEINFO.md（只读，由 zone-daemon 管理员维护，禁止修改）。
+- 维护者/开发者指南见 DEVELOP.md（可读写）。
+- 不要把重要文件写到 $HOME 之外；Zone 只能写入自己的 $HOME。
+`
+
+const zoneDevelopText = `# DEVELOP.md
+
+这是当前 Zone 的开发者/维护者指南（类似 AGENTS.md），写给维护者和开发者，可读可写。
+
+- 在这里记录你的仓库约定、常用命令、测试方法、架构说明和注意事项。
+- README.md 写给使用者（使用说明），DEVELOP.md 写给维护者/开发者（开发指南），ZONEINFO.md 是只读的 Zone 环境信息（由 zone-daemon 管理员维护，禁止修改）。
+- 每个 Git 仓库也应同时维护两份说明：README.md 写给使用者（使用指导），DEVELOP.md 写给维护者/开发者（开发指南）。
+- 修改项目时请同步更新对应的 README.md 与 DEVELOP.md。
+`
+
+func ensureZoneInfo(z *Zone) error {
+	shared := filepath.Join(zonesRoot, zoneInfoName)
 	if err := os.MkdirAll(zonesRoot, 0o755); err != nil {
 		return err
 	}
-	if err := os.WriteFile(shared, []byte(zoneReadmeText), 0o644); err != nil {
+	// Remove the legacy shared README source; README.md is now a writable per-zone file.
+	_ = os.Remove(filepath.Join(zonesRoot, "README.zone.md"))
+	if _, err := os.Stat(shared); os.IsNotExist(err) {
+		if err := os.WriteFile(shared, []byte(zoneInfoText), 0o444); err != nil {
+			return err
+		}
+	}
+	if err := os.Chmod(shared, 0o444); err != nil {
 		return err
 	}
-	if err := os.Chmod(shared, 0o644); err != nil {
-		return err
-	}
-	link := filepath.Join(z.Dir(), "README.md")
+	link := filepath.Join(z.Dir(), "ZONEINFO.md")
 	if fi, err := os.Lstat(link); err == nil {
 		if fi.Mode()&os.ModeSymlink != 0 {
 			if target, err := os.Readlink(link); err == nil && target == shared {
@@ -374,7 +405,41 @@ func ensureZoneReadme(z *Zone) error {
 	if err := os.Symlink(shared, link); err != nil {
 		return err
 	}
-	_ = os.Lchown(link, z.UID(), z.UID())
+	_ = os.Lchown(link, 0, 0)
+	return nil
+}
+
+func ensureZoneReadme(z *Zone) error {
+	readme := filepath.Join(z.Dir(), zoneReadmeName)
+	fi, err := os.Lstat(readme)
+	if err == nil {
+		// Migrate the old shared read-only README symlink to a writable per-zone README.
+		if fi.Mode()&os.ModeSymlink == 0 {
+			if fi.IsDir() {
+				return fmt.Errorf("zone %s: %s is a directory", z.Name, readme)
+			}
+			return nil
+		}
+		_ = os.Remove(readme)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.WriteFile(readme, []byte(zoneReadmeText), 0o644); err != nil {
+		return err
+	}
+	_ = os.Chown(readme, z.UID(), z.UID())
+	return nil
+}
+
+func ensureZoneDevelop(z *Zone) error {
+	develop := filepath.Join(z.Dir(), zoneDevelopName)
+	if _, err := os.Stat(develop); err == nil {
+		return nil
+	}
+	if err := os.WriteFile(develop, []byte(zoneDevelopText), 0o644); err != nil {
+		return err
+	}
+	_ = os.Chown(develop, z.UID(), z.UID())
 	return nil
 }
 
@@ -411,8 +476,9 @@ func createZoneDir(z *Zone) error {
 			return err
 		}
 		_ = os.Chown(bashrc, uid, uid)
-	} else {
-		migrateLegacyBashrc(bashrc, uid)
+	}
+	if err := ensureZoneInfo(z); err != nil {
+		return err
 	}
 	if err := ensureZoneReadme(z); err != nil {
 		return err
@@ -420,73 +486,10 @@ func createZoneDir(z *Zone) error {
 	return ensureZoneDevelop(z)
 }
 
-const zoneDevelopText = `# DEVELOP.md
-
-这是当前 Zone 的开发说明文件（类似 AGENTS.md），写给维护者和开发者，可读可写。
-
-- 在这里记录你的仓库约定、常用命令、测试方法、架构说明和注意事项。
-- 每个 Git 仓库也应同时维护两份说明：README.md 写给使用者（使用指导），DEVELOP.md 写给维护者/开发者（开发指南）。
-- 修改项目时请同步更新对应的 README.md 与 DEVELOP.md。
-`
-
-func ensureZoneDevelop(z *Zone) error {
-	develop := filepath.Join(z.Dir(), "DEVELOP.md")
-	if _, err := os.Stat(develop); err == nil {
-		return nil
-	}
-	if err := os.WriteFile(develop, []byte(zoneDevelopText), 0o644); err != nil {
-		return err
-	}
-	_ = os.Chown(develop, z.UID(), z.UID())
-	return nil
-}
-
 func defaultZoneBashrc() string {
 	return "export PATH=\"$HOME/bin:" + zoneEnvPath + "\"\n" +
 		"export TMPDIR=\"$HOME/tmp\"\n" +
 		"export no_proxy=\"" + defaultNoProxy + "," + zoneDomain() + "\"\n"
-}
-
-// migrateLegacyBashrc removes the old deployment-wide proxy block from the
-// generated .bashrc. Only the exact template we used to write is migrated, so
-// hand-edited files are left untouched.
-func migrateLegacyBashrc(path string, uid int) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return
-	}
-	lines := strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
-	if len(lines) < 2 || !strings.HasPrefix(lines[0], "export PATH=\"$HOME/.nix-profile/bin:$HOME/bin:") {
-		return
-	}
-	// Old Nix template (possibly with legacy proxy lines): rewrite to the
-	// current Ubuntu template, keeping the file only when it matches our shape.
-	if lines[len(lines)-1] != "export no_proxy=\""+defaultNoProxy+","+zoneDomain()+"\"" &&
-		!strings.HasPrefix(lines[len(lines)-1], "export no_proxy=\"") {
-		return
-	}
-	// Strip the old proxy lines and NIX_REMOTE; bail on hand-edited content.
-	ok := true
-	for _, line := range lines[1:] {
-		if line == "export NIX_REMOTE=daemon" || line == "export TMPDIR=\"$HOME/tmp\"" ||
-			strings.HasPrefix(line, "export no_proxy=\"") ||
-			strings.HasPrefix(line, "export http_proxy=") ||
-			strings.HasPrefix(line, "export https_proxy=") {
-			continue
-		}
-		ok = false
-		break
-	}
-	if !ok {
-		return
-	}
-	if string(b) == defaultZoneBashrc() {
-		return
-	}
-	if err := os.WriteFile(path, []byte(defaultZoneBashrc()), 0o644); err == nil {
-		_ = os.Chmod(path, 0o644)
-		_ = os.Chown(path, uid, uid)
-	}
 }
 
 func zoneEnv(z *Zone) []string {

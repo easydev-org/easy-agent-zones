@@ -292,7 +292,7 @@ func lookPath(name string) (string, error) {
 // installReadOnlySeccomp blocks syscalls that Landlock does not cover and that
 // could still change state from a read-only shell: metadata chmod/chown/utime/
 // xattr changes, process signalling/ptrace, io_uring, and outbound connect
-// (which could otherwise ask root services such as nix-daemon to write).
+// (which could otherwise ask host root services to write).
 // Only x86_64 is filtered; other architectures rely on Landlock.
 func installReadOnlySeccomp() error {
 	if runtime.GOARCH != "amd64" {

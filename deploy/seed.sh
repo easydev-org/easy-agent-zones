@@ -2,7 +2,7 @@
 # First-boot seed: copy the image's Ubuntu userland and apt state to the PVC so
 # packages installed by any zone survive pod restarts. Existing PVC data wins.
 set -e
-P=/mnt/nix
+P=/mnt/ubuntu
 mkdir -p "$P"
 
 copy_dir() {

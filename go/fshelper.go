@@ -121,23 +121,8 @@ func fsStatInfo(fi os.FileInfo, follow bool) *fsInfo {
 	}
 }
 
-func isZoneReadme(path string) bool {
-	home := os.Getenv("HOME")
-	if home == "" {
-		return false
-	}
-	clean := filepath.Clean(path)
-	return clean == filepath.Join(home, "README.md")
-}
-
 func fsHelperHandle(req *fsHelperRequest) fsHelperResponse {
 	fail := func(resp fsHelperResponse) fsHelperResponse { return resp }
-	switch req.Op {
-	case "write", "append", "remove", "move", "mkdir":
-		if isZoneReadme(req.Path) || (req.Op == "move" && isZoneReadme(req.Dest)) {
-			return fsHelperResponse{OK: false, ErrCode: fsErrFailed, Error: "README.md is read-only; use DEVELOP.md for your notes"}
-		}
-	}
 	switch req.Op {
 	case "read":
 		var fi os.FileInfo

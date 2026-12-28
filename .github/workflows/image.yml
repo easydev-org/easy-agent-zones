@@ -1,7 +1,7 @@
 name: image
 
 # Build the all-in-one zone image on GitHub and publish it to ghcr.
-# The image contains nix + runit + the Go zone-daemon binary.
+# The image contains Ubuntu userland + runit + the Go zone-daemon binary.
 
 on:
   push:
