@@ -20,12 +20,14 @@ copy_dir() {
 # The whole /usr is mounted from the PVC in the main container, so copy it
 # wholesale on first boot (entrypoint and wrappers live under /opt/zones).
 copy_dir "/usr" "usr"
-# The apt wrappers shadow the real tools inside the mounted /usr; install them
-# into the PVC copy too so they survive the /usr mount.
-if [ -d "$P/usr/bin" ] && [ ! -e "$P/usr/bin/.zone-apt-wrappers" ]; then
-  cp -a /opt/zones/bin/apt-get /opt/zones/bin/apt /opt/zones/bin/apt-cache "$P/usr/bin/"
-  touch "$P/usr/bin/.zone-apt-wrappers"
-fi
+# Restore real apt/dpkg binaries in the PVC copy (a previous seed may have
+# overwritten them with the zone wrappers; wrappers now live only in
+# /opt/zones/bin and shadow /usr/bin via PATH).
+for tool in apt-get apt apt-cache dpkg dpkg-deb dpkg-query; do
+  if [ -x "/usr/bin/$tool" ]; then
+    cp -a "/usr/bin/$tool" "$P/usr/bin/$tool"
+  fi
+done
 for rel in var/lib/dpkg var/lib/apt var/cache/apt etc/apt etc/alternatives etc/ssl; do
   copy_dir "/$rel" "$rel"
 done

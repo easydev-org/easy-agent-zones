@@ -13,14 +13,6 @@ rm -rf /root/zones/bin/__pycache__ 2>/dev/null || true
 
 chmod 755 /root 2>/dev/null || true
 
-# 1b. /usr 来自 PVC 时，确保 apt 包装脚本存在（镜像种子 /opt/zones/bin）
-for t in apt-get apt apt-cache; do
-  if [ -x "/usr/bin/$t" ] && [ ! -e "/usr/bin/.zone-apt-wrappers" ]; then
-    cp -a "/opt/zones/bin/$t" "/usr/bin/$t"
-  fi
-done
-[ -d /usr/bin ] && touch /usr/bin/.zone-apt-wrappers 2>/dev/null || true
-
 # 2. /etc/service（可能被 PVC 覆盖）：补齐 runit 服务定义
 #    zone-network 总是覆盖（启动命令可能随版本变化）
 for svc in keepalive zone-network; do
