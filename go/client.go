@@ -46,7 +46,7 @@ func usage() {
   ping
   status
   list                        # list registered zones (name, id, ip)
-  add <name> [--mem 16g] [--cpu 2] [--pids 512]   # dynamically add a zone by name
+  add <name> [--mem 16g] [--cpu 2] [--pids 512] [--proxy URL]   # dynamically add a zone by name
   del <name> [--keep-files]   # dynamically delete a zone (processes + netns + veth + files)
   limits [<name>]             # show limits, live usage and last OOM event (all zones or one)
   oomlog <name> [lines]       # show OOM history of a zone (killed processes, time, rss)
@@ -128,6 +128,14 @@ func ctlClient(args []string) int {
 				v, _ := strconv.ParseInt(args[i], 10, 64)
 				req.PidsMax = v
 				req.HasPids = true
+			case "--proxy":
+				i++
+				if i >= len(args) {
+					usage()
+					return 2
+				}
+				req.Proxy = args[i]
+				req.HasProxy = true
 			default:
 				if zoneName == "" {
 					zoneName = args[i]
@@ -192,6 +200,9 @@ func ctlClient(args []string) int {
 		for _, l := range r.Limits {
 			fmt.Printf("%-12s id=%-4d ip=%-14s mem=%-8s cpu=%-5g pids=%d\n", l.Name, l.ID, l.IP,
 				fmtBytes(l.MemoryMax), l.CPUMax, l.PidsMax)
+			if l.Proxy != "" {
+				fmt.Printf("             proxy: %s\n", l.Proxy)
+			}
 			if l.Stats != nil {
 				fmt.Printf("             current: mem=%s peak=%s cpu=%s pids=%d oom_kills=%d\n",
 					fmtBytes(l.Stats.MemoryCurrent), fmtBytes(l.Stats.MemoryPeak), fmtCPUTime(l.Stats.CPUUsageUsec), l.Stats.PidsCurrent, l.Stats.OOMKills)

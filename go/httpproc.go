@@ -449,7 +449,7 @@ func (d *Daemon) withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, PUT, DELETE, OPTIONS")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -484,7 +484,7 @@ func (d *Daemon) handleHTTPInfo(w http.ResponseWriter, r *http.Request) {
 func zoneHTTPInfo(z *Zone) map[string]any {
 	return map[string]any{
 		"name": z.Name, "id": z.ID, "ip": z.IP(), "home": z.Dir(),
-		"memoryMax": z.MemoryMax, "cpuMax": z.CPUMax, "pidsMax": z.PidsMax,
+		"memoryMax": z.MemoryMax, "cpuMax": z.CPUMax, "pidsMax": z.PidsMax, "proxy": z.Proxy,
 	}
 }
 
@@ -502,6 +502,7 @@ func (d *Daemon) handleHTTPZones(w http.ResponseWriter, r *http.Request) {
 			MemoryMax *int64   `json:"memoryMax"`
 			CPUMax    *float64 `json:"cpuMax"`
 			PidsMax   *int64   `json:"pidsMax"`
+			Proxy     *string  `json:"proxy"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 			httpErr(w, 400, "invalid json: "+err.Error())
@@ -520,6 +521,12 @@ func (d *Daemon) handleHTTPZones(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			httpErr(w, 500, err.Error())
 			return
+		}
+		if req.Proxy != nil {
+			if err := d.zones.SetProxy(z.Name, *req.Proxy); err != nil {
+				httpErr(w, 400, err.Error())
+				return
+			}
 		}
 		if req.MemoryMax != nil || req.CPUMax != nil || req.PidsMax != nil {
 			mem, cpu, pids := z.MemoryMax, z.CPUMax, z.PidsMax
@@ -571,10 +578,18 @@ func (d *Daemon) handleHTTPZone(w http.ResponseWriter, r *http.Request) {
 	case sub == "" && r.Method == http.MethodGet:
 		writeHTTPJSON(w, 200, map[string]any{
 			"ok": true, "name": z.Name, "id": z.ID, "ip": z.IP(), "home": z.Dir(),
-			"memoryMax": z.MemoryMax, "cpuMax": z.CPUMax, "pidsMax": z.PidsMax,
+			"memoryMax": z.MemoryMax, "cpuMax": z.CPUMax, "pidsMax": z.PidsMax, "proxy": z.Proxy,
 		})
+	case sub == "" && r.Method == http.MethodDelete:
+		if err := d.deleteZone(z.Name, false); err != nil {
+			httpErr(w, 500, err.Error())
+			return
+		}
+		writeHTTPJSON(w, 200, map[string]any{"ok": true})
 	case sub == "limits" && (r.Method == http.MethodPatch || r.Method == http.MethodPost || r.Method == http.MethodPut):
 		d.httpZoneUpdateLimits(w, r, z)
+	case sub == "proxy" && (r.Method == http.MethodPatch || r.Method == http.MethodPost || r.Method == http.MethodPut):
+		d.httpZoneUpdateProxy(w, r, z)
 	case sub == "fs" && r.Method == http.MethodPost:
 		d.httpZoneFS(w, r, z)
 	case sub == "procs" && r.Method == http.MethodGet:
@@ -629,6 +644,25 @@ func (d *Daemon) httpZoneUpdateLimits(w http.ResponseWriter, r *http.Request, z 
 			httpErr(w, 500, "cgroup apply: "+err.Error())
 			return
 		}
+	}
+	writeHTTPJSON(w, 200, map[string]any{"ok": true, "zone": zoneHTTPInfo(z)})
+}
+
+func (d *Daemon) httpZoneUpdateProxy(w http.ResponseWriter, r *http.Request, z *Zone) {
+	var req struct {
+		Proxy *string `json:"proxy"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		httpErr(w, 400, "invalid json: "+err.Error())
+		return
+	}
+	if req.Proxy == nil {
+		httpErr(w, 400, "proxy is required (use an empty string to clear it)")
+		return
+	}
+	if err := d.zones.SetProxy(z.Name, *req.Proxy); err != nil {
+		httpErr(w, 400, err.Error())
+		return
 	}
 	writeHTTPJSON(w, 200, map[string]any{"ok": true, "zone": zoneHTTPInfo(z)})
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -125,7 +126,21 @@ func sandboxDomainSuffixes() []string {
 	return out
 }
 
-func proxyURL() string { return os.Getenv("ZONE_PROXY") }
+func validateProxyURL(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("invalid proxy URL %q", raw)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+		return nil
+	default:
+		return fmt.Errorf("unsupported proxy URL scheme %q", u.Scheme)
+	}
+}
 
 // zoneDomain returns the private DNS domain used for zone names (default
 // "zonelocal"): a single-label top-level name not delegated in the IANA root

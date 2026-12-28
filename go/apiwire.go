@@ -26,6 +26,8 @@ type apiRequestExt struct {
 	HasMem    bool     `json:"has_mem,omitempty"`
 	HasCPU    bool     `json:"has_cpu,omitempty"`
 	HasPids   bool     `json:"has_pids,omitempty"`
+	Proxy     string   `json:"proxy,omitempty"`
+	HasProxy  bool     `json:"has_proxy,omitempty"`
 }
 
 func spawnSignalName(sig syscall.Signal) string {

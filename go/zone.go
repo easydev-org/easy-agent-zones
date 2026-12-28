@@ -21,6 +21,7 @@ type Zone struct {
 	MemoryMax int64   `json:"memory_max,omitempty"` // bytes; 0 = unlimited
 	CPUMax    float64 `json:"cpu_max,omitempty"`    // cores; 0 = unlimited
 	PidsMax   int64   `json:"pids_max,omitempty"`   // processes+threads of zone uid; 0 = unlimited
+	Proxy     string  `json:"proxy,omitempty"`      // optional per-zone HTTP(S) proxy URL
 }
 
 func (z *Zone) UID() int { return z.ID }
@@ -130,6 +131,24 @@ func (r *zoneRegistry) SetLimits(name string, mem int64, cpu float64, pids int64
 	return nil
 }
 
+// SetProxy updates the optional per-zone HTTP proxy URL.
+func (r *zoneRegistry) SetProxy(name, proxy string) error {
+	name = strings.ToLower(name)
+	proxy = strings.TrimSpace(proxy)
+	if err := validateProxyURL(proxy); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	z, ok := r.byName[name]
+	if !ok {
+		return fmt.Errorf("zone %q not found", name)
+	}
+	z.Proxy = proxy
+	r.saveLocked()
+	return nil
+}
+
 // registerWithID registers a zone with a fixed ID (used to adopt legacy
 // zoneNNN directories whose uid/IP depend on the number).
 func (r *zoneRegistry) registerWithID(name string, id int) *Zone {
@@ -226,6 +245,48 @@ func (r *zoneRegistry) load() error {
 
 // ---------- zone filesystem ----------
 
+func zoneBashrcPathLine() string {
+	return "export PATH=\"$HOME/.nix-profile/bin:$HOME/bin:" + zoneEnvPath + "\""
+}
+
+func defaultZoneBashrc() string {
+	return zoneBashrcPathLine() + "\n" +
+		"export NIX_REMOTE=daemon\n" +
+		"export TMPDIR=\"$HOME/tmp\"\n"
+}
+
+// migrateLegacyBashrc removes the old deployment-wide proxy block from the
+// generated .bashrc. Only the exact template we used to write is migrated, so
+// hand-edited files are left untouched.
+func migrateLegacyBashrc(path string, uid int) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	lines := strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
+	if len(lines) < 3 ||
+		!strings.HasPrefix(lines[0], "export PATH=\"$HOME/.nix-profile/bin:$HOME/bin:") ||
+		lines[len(lines)-2] != "export NIX_REMOTE=daemon" ||
+		lines[len(lines)-1] != "export TMPDIR=\"$HOME/tmp\"" {
+		return
+	}
+	middle := lines[1 : len(lines)-2]
+	if len(middle) == 0 {
+		return
+	}
+	for _, line := range middle {
+		if !(strings.HasPrefix(line, "export http_proxy=") ||
+			strings.HasPrefix(line, "export https_proxy=") ||
+			strings.HasPrefix(line, "export no_proxy=")) {
+			return
+		}
+	}
+	if err := os.WriteFile(path, []byte(defaultZoneBashrc()), 0o644); err == nil {
+		_ = os.Chmod(path, 0o644)
+		_ = os.Chown(path, uid, uid)
+	}
+}
+
 func createZoneDir(z *Zone) error {
 	dir := z.Dir()
 	uid := z.UID()
@@ -242,9 +303,7 @@ func createZoneDir(z *Zone) error {
 			return err
 		}
 		_ = os.Chmod(p, mode)
-		if err := os.Chown(p, uid, uid); err != nil {
-			return err
-		}
+		_ = os.Chown(p, uid, uid)
 	}
 	profile := filepath.Join(dir, ".profile")
 	if _, err := os.Stat(profile); os.IsNotExist(err) {
@@ -255,18 +314,12 @@ func createZoneDir(z *Zone) error {
 	}
 	bashrc := filepath.Join(dir, ".bashrc")
 	if _, err := os.Stat(bashrc); os.IsNotExist(err) {
-		content := "export PATH=\"$HOME/.nix-profile/bin:$HOME/bin:" + zoneEnvPath + "\"\n"
-		if p := proxyURL(); p != "" {
-			content += "export http_proxy=\"" + p + "\"\n" +
-				"export https_proxy=\"" + p + "\"\n" +
-				"export no_proxy=\"" + getenvDefault("ZONE_NO_PROXY", defaultNoProxy) + "\"\n"
-		}
-		content += "export NIX_REMOTE=daemon\n" +
-			"export TMPDIR=\"$HOME/tmp\"\n"
-		if err := os.WriteFile(bashrc, []byte(content), 0o644); err != nil {
+		if err := os.WriteFile(bashrc, []byte(defaultZoneBashrc()), 0o644); err != nil {
 			return err
 		}
 		_ = os.Chown(bashrc, uid, uid)
+	} else {
+		migrateLegacyBashrc(bashrc, uid)
 	}
 	return nil
 }
@@ -287,8 +340,8 @@ func zoneEnv(z *Zone) []string {
 		fmt.Sprintf("ZONE_CPU_MAX=%g", z.CPUMax),
 		fmt.Sprintf("ZONE_PIDS_MAX=%d", z.PidsMax),
 	}
-	if p := proxyURL(); p != "" {
-		env = append(env, "http_proxy="+p, "https_proxy="+p, "no_proxy="+getenvDefault("ZONE_NO_PROXY", defaultNoProxy))
+	if z.Proxy != "" {
+		env = append(env, "http_proxy="+z.Proxy, "https_proxy="+z.Proxy, "no_proxy="+getenvDefault("ZONE_NO_PROXY", defaultNoProxy))
 	}
 	return env
 }

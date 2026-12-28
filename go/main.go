@@ -17,10 +17,15 @@ import (
 )
 
 func main() {
-	// Load deployment-specific configuration (domain suffixes, proxy, ...).
-	// Default location on the PVC; override with ZONE_CONFIG.
-	loadConfigFile(envOr("ZONE_CONFIG", filepath.Join("/root", "zones", "config.env")))
 	args := os.Args[1:]
+	// Helper modes start inside a zone (or a namespace only) and must not load
+	// the deployment's config.env: anything set there would leak into the zone
+	// process environment (for example a deployment-wide proxy).
+	if len(args) == 0 || (args[0] != "__mknetns" && args[0] != "__zone-exec" && args[0] != "__fshelper") {
+		// Load deployment-specific configuration (domain suffixes, proxy, ...).
+		// Default location on the PVC; override with ZONE_CONFIG.
+		loadConfigFile(envOr("ZONE_CONFIG", filepath.Join("/root", "zones", "config.env")))
+	}
 	if len(args) > 0 {
 		switch args[0] {
 		case "__mknetns":
