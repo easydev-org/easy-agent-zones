@@ -1,0 +1,7 @@
+#!/bin/sh
+# Shared pod apt helper wrapper. Zones (unprivileged uids) forward to the
+# root-side helper; root runs the real tool directly.
+if [ "$(id -u)" != "0" ] && [ -S /run/zone-apt.sock ]; then
+  exec /opt/zones/zone-daemon __apt-client apt-cache "$@"
+fi
+exec /usr/bin/apt-cache "$@"

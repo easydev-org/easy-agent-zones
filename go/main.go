@@ -21,7 +21,7 @@ func main() {
 	// Helper modes start inside a zone (or a namespace only) and must not load
 	// the deployment's config.env: anything set there would leak into the zone
 	// process environment.
-	if len(args) == 0 || (args[0] != "__mknetns" && args[0] != "__zone-exec" && args[0] != "__fshelper") {
+	if len(args) == 0 || (args[0] != "__mknetns" && args[0] != "__zone-exec" && args[0] != "__fshelper" && args[0] != "__apt-client") {
 		// Load deployment-specific configuration (domain suffixes, proxy, ...).
 		// Default location on the PVC; override with ZONE_CONFIG.
 		loadConfigFile(envOr("ZONE_CONFIG", filepath.Join("/root", "zones", "config.env")))
@@ -35,6 +35,8 @@ func main() {
 			os.Exit(zoneExecMain(args[1:]))
 		case "__fshelper":
 			os.Exit(fsHelperMain())
+		case "__apt-client":
+			os.Exit(aptClientMain(args[1:]))
 		case "__holder":
 			count := defaultZones
 			if len(args) > 1 {
@@ -93,6 +95,7 @@ func runSupervisor(count int) int {
 
 	// Prepare cgroup v2 (real per-zone limits). Needs CAP_SYS_ADMIN and an
 	// unconfined seccomp/AppArmor profile; if unavailable, limits are disabled.
+	startAptServer()
 	cgRealReady = cgroupSetup()
 	startCgroupServer()
 	procHideSetup()

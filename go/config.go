@@ -37,7 +37,7 @@ var (
 	podHTTPAddr = envOr("ZONE_HTTP_ADDR", ":80")
 	resolvPath  = envOr("ZONE_RESOLV", "/etc/resolv.conf")
 	nameRe      = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]*$`)
-	zoneEnvPath = "/nix/var/nix/profiles/zones/bin:/nix/var/nix/profiles/default/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+	zoneEnvPath = "/opt/zones/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 )
 
 func envOr(k, d string) string {
@@ -62,10 +62,10 @@ func logf(format string, a ...any) {
 
 const defaultNoProxy = "localhost,127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.svc,.svc.cluster.local"
 
-// zoneLocalPath is the PATH inside a zone: the zone's own nix profile and
-// per-user bin first, then the shared system profiles installed in /nix/store.
+// zoneLocalPath is the PATH inside a zone: the zone's own bin first, then the
+// shared pod userland (including the apt wrappers in /opt/zones/bin).
 func zoneLocalPath(dir string) string {
-	return filepath.Join(dir, ".nix-profile", "bin") + ":" + filepath.Join(dir, "bin") + ":" + zoneEnvPath
+	return filepath.Join(dir, "bin") + ":" + zoneEnvPath
 }
 
 func getenvDefault(k, d string) string {

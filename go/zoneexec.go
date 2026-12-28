@@ -72,10 +72,10 @@ func zonePath(z *Zone, p string) (string, error) {
 // zoneEnvOverrides turns a map of caller-supplied env vars into KEY=VALUE
 // entries. Like the original worker protocol, caller env is applied over the
 // zone's own environment, but the variables that define the zone (HOME, PATH,
-// TMPDIR, NIX_REMOTE, ZONE_*) are reserved and cannot be overridden.
+// TMPDIR, ZONE_*) are reserved and cannot be overridden.
 func zoneEnvOverrides(z *Zone, env map[string]string) []string {
 	reserved := map[string]bool{
-		"HOME": true, "PATH": true, "TMPDIR": true, "NIX_REMOTE": true,
+		"HOME": true, "PATH": true, "TMPDIR": true,
 	}
 	var out []string
 	for k, v := range env {

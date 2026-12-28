@@ -8,7 +8,7 @@
 - **独立文件边界**：只能写自己的 `/home/<name>`，可读其他 zone（只读）；由 **Landlock** + uid 强制
 - **独立网络**：独立 netns（127.0.0.1 只访问自己、端口互不冲突），**不能直连其他 zone IP**，
   只能通过 `*.<ZONE_DOMAIN>`（默认 `*.zonelocal`）域名经网关（10.200.0.1:80）访问
-- **独立 nix profile**：`nix profile add` 装到各自 `$HOME`，`/nix/store` 共享只读
+- **共享 pod apt**：所有 zone 共享 pod 的 Ubuntu 26.04 根用户态，`apt-get install` 装的包在 PVC 上持久化且所有 zone 可用
 - **常驻服务**：每个 zone 一个 `runsvdir -P /home/<name>/service`，进程退出自动重启
 
 ## 架构
@@ -16,9 +16,9 @@
 ```
 runsvdir (PID 1)
 ├── keepalive            sleep infinity
-├── nix-daemon           nix-daemon --daemon
 └── zone-network         zone-daemon up 100
       ├── parent（pod netns）
+      │     ├── 启动 root 侧 apt 助手（/run/zone-apt.sock，zone 通过它共享 pod apt）
       │     ├── 建 up-pod/up-holder veth，把 up-holder 移入 holder netns
       │     ├── nftables SNAT + FORWARD（10.200/16, 10.201/16）
       │     ├── 路由 10.200.0.0/16 via 10.201.0.2
@@ -69,7 +69,7 @@ runsvdir (PID 1)
 - **HTTP**：内置两个 `httputil.ReverseProxy`（pod 前置 :80 + 网关 10.200.0.1:80），不再需要 caddy。
 - **exec**：原 C 程序 `zone-exec` 合并为同一二进制的内部子命令，不再需要 gcc 构建期编译 C。
 - **服务**：仍使用 runit（每 zone 一个 runsvdir，由 holder 在 zone 内 exec），不重写 supervisor。
-- **nix-daemon**：保留（Nix 协议需要），PID 1 仍为 runit。
+- **apt 共享**：不再需要 nix-daemon；supervisor（root）提供 apt 助手，zone 内 `apt-get`/`apt` 转发给它执行，装到 pod 共享的 Ubuntu 根用户态。PID 1 仍为 runit。
 
 ## 构建
 
@@ -87,15 +87,15 @@ ghcr.io/easydev-org/easy-agent-zones:<git-sha>
 podman build -t easy-agent-zones:latest -f Containerfile .
 ```
 
-镜像内运行期只装 `runit`；`go` 仅在构建期用 `nix shell nixpkgs#go` 编译 `zone-daemon`。
-Containerfile 里不包含任何私有域名/代理地址，构建不需要代理（依赖 Go module proxy 与 nix 缓存）。
+镜像基于 `ubuntu:26.04`，运行期装 `runit`、`ripgrep` 等；`go` 只在构建期编译 `zone-daemon`。
+Containerfile 里不包含任何私有域名/代理地址，构建不需要代理（依赖 Go module proxy 与 Ubuntu 源）。
 
 ## 运行（k8s）
 
-见 `deploy/sandbox-dev.yaml`：一个 PVC（subPath 挂 `/nix/store`、`/nix/var`、`/root`、`/etc/service`、`/home`）+ 一个 pod，
+见 `deploy/sandbox-dev.yaml`：一个 PVC（subPath 挂 `/usr/*`、`/var/lib/dpkg`、`/var/lib/apt`、`/var/cache/apt`、`/etc/apt`、`/etc/alternatives`、`/root`、`/etc/service`、`/home`）+ 一个 pod，
 镜像直接使用 ghcr 上的 `ghcr.io/easydev-org/easy-agent-zones:latest`。
-首次启动时 `seed-nix` initContainer 把镜像里的 `/nix` 拷到 PVC；`entrypoint.sh` 每次启动把镜像内的
-`/root/zones/bin/zone-daemon` 种子同步到 PVC，并补齐 `/etc/service`（keepalive / nix-daemon / zone-network）。
+首次启动时 `seed-nix` initContainer 把镜像里的 Ubuntu 用户态和 apt 状态拷到 PVC；`entrypoint.sh` 每次启动把镜像内的
+`/root/zones/bin/zone-daemon` 种子同步到 PVC，并补齐 `/etc/service`（keepalive / zone-network）。
 
 要点：
 - `capabilities: add [NET_ADMIN, NET_RAW]`（建 bridge/veth、写 nftables）
@@ -108,7 +108,7 @@ Containerfile 里不包含任何私有域名/代理地址，构建不需要代�
   # /root/zones/config.env
   ZONE_DOMAIN=zonelocal                          # zone 私有域名（默认 zonelocal；勿用 *.local）
   ZONE_SANDBOX_DOMAINS=example.com,example.org   # 允许的 sandbox 公网域名后缀
-  ZONE_PROXY=http://proxy.example:7890           # 可选：仅供 nix-daemon 使用，不会注入 zone
+  ZONE_PROXY=http://proxy.example:7890           # 可选：仅供共享 apt 助手使用，不会注入 zone
   ZONE_OPENCODE_UPSTREAM=127.0.0.1:4096          # opencode.sandbox.<域名> 的后端
   ```
   未配置 `ZONE_SANDBOX_DOMAINS` 时默认只识别 `*.sandbox.local` 这类占位域名。
@@ -129,7 +129,7 @@ zone 的标识是**名字**（不是编号）。名字规则：小写字母、�
 
 zone 内环境变量：`ZONE_NAME=<name>`、`ZONE_DOMAIN=<domain>`、`ZONE_FQDN=<name>.<domain>`、`HOME=/home/<name>`。
 
-访问其他 zone 的服务时使用 `<port>--<zone>.<ZONE_DOMAIN>`（默认 `<port>--<zone>.zonelocal`）；例如本 zone 在 8080 端口启动服务后，可用 `http://8080--<zonename>.zonelocal` 访问。`.bashrc` 只保留 `PATH`、`NIX_REMOTE`、`TMPDIR` 和不走代理的 `no_proxy`（包含当前 zone 域名后缀），不预置 `http_proxy`/`https_proxy`，需要代理时在命令中动态指定。
+访问其他 zone 的服务时使用 `<port>--<zone>.<ZONE_DOMAIN>`（默认 `<port>--<zone>.zonelocal`）；例如本 zone 在 8080 端口启动服务后，可用 `http://8080--<zonename>.zonelocal` 访问。`.bashrc` 只保留 `PATH`、`TMPDIR` 和不走代理的 `no_proxy`（包含当前 zone 域名后缀），不预置 `http_proxy`/`https_proxy`，需要代理时在命令中动态指定。
 
 ### 资源限制（内存 / CPU / 进程数，cgroup v2 真实限制）
 
@@ -171,29 +171,26 @@ zone 内环境变量：`ZONE_NAME=<name>`、`ZONE_DOMAIN=<domain>`、`ZONE_FQDN=
 
 file 模式下，输出文件由 zone-daemon 在 zone 内创建（属主为 zone UID）后以已打开 fd 交给进程，避免只读进程自己写文件；同时设置 `PYTHONDONTWRITEBYTECODE=1`。landlock/seccomp 限制对子进程自动继承。
 
-### 在 zone 内用 Nix 安装软件
+### 在 zone 内用 apt 安装软件
 
-每个 zone 共享只读 `/nix/store` 和同一个 `nix-daemon`，但各自拥有独立的 `$HOME/.nix-profile`。因此 zone 里可以直接用 `nix profile` 安装自己的包，不需要、也不要修改全局 profile：
+所有 zone 共享 pod 的 Ubuntu 26.04 根用户态（`/usr`、`/var/lib/dpkg`、`/var/lib/apt`、`/var/cache/apt`、`/etc/apt`、`/etc/alternatives` 都在 PVC 上）。任意 zone 里直接执行 `apt-get` / `apt` 即可安装包，装完后所有 zone 都能使用；pod 重启后已装的包不丢失：
 
 ```sh
-# 安装（必须指定当前 zone 的 profile）
-nix profile add --no-warn-dirty --profile "$HOME/.nix-profile" nixpkgs#<package>
-
-# 查看当前 zone 已安装的包
-nix profile list --profile "$HOME/.nix-profile"
-
-# 卸载
-nix profile remove --profile "$HOME/.nix-profile" <name>
+apt-get update
+apt-get install -y <package>
+apt list --installed
+apt-get remove <package>
 ```
 
 说明：
 
-- 安装后的命令在 `$HOME/.nix-profile/bin`，该目录已包含在 `PATH` 中。
-- `/nix/store` 在所有 zone 之间共享；多个 zone 安装同一个包时，store path 只保存/下载一份，不会重复占用磁盘。
-- `NIX_REMOTE=daemon` 已在 zone 环境中设置；`nix profile add` 下载包由共享 `nix-daemon` 处理，使用部署级代理配置（`/root/zones/config.env` 的 `ZONE_PROXY`），不需要在 zone 内设置代理。
-- zone 内直接访问公网的命令（如 `curl`、`wget`、直接拉取 flake 源）不预置 `http_proxy` / `https_proxy`；如果这些命令需要代理，请在命令中动态指定，例如 `https_proxy=http://... curl ...`。
-- 每个 zone 的 `.bashrc` 只保留基础变量（`PATH`、`NIX_REMOTE`、`TMPDIR`、`no_proxy`），不预置代理。
-- 通过 `nix profile` 安装的包在 `/nix/store` 中共享，但 profile 与 generation 保存在各自 `$HOME` 内，互不影响。
+- Zone 进程以非特权 uid 运行并被 Landlock 限制为只能写自己的 `$HOME`，所以 `apt-get` / `apt` / `apt-cache` 由 `/opt/zones/bin` 下的包装脚本转发给 supervisor（root）上的共享 apt 助手（Unix socket `/run/zone-apt.sock`）。
+- 助手串行执行，使用部署级代理配置（`/root/zones/config.env` 的 `ZONE_PROXY`），不需要在 zone 内设置代理。
+- 只允许 Ubuntu 仓库中的包名；不支持本地 `.deb`、URL、路径参数，也不支持 `-o`/`-c`/`--pre-invoke` 等可执行任意命令的选项。
+- 安装后的命令位于 `/usr/bin` 等系统目录，已在 `PATH` 中。
+- 不要直接修改共享的 `/usr`、`/var/lib/dpkg`、`/var/lib/apt`；所有安装/卸载请通过 `apt-get` / `apt`。
+- zone 内直接访问公网的命令（如 `curl`、`wget`）不预置 `http_proxy` / `https_proxy`；需要代理时请在命令中动态指定。
+- 每个 zone 的 `.bashrc` 只保留基础变量（`PATH`、`TMPDIR`、`no_proxy`），不预置代理。
 
 ### zone 域名
 
@@ -237,7 +234,6 @@ zone-daemon restart
 ├── tmp/                  TMPDIR（Landlock 下 /tmp 不可写）
 ├── logs/                 服务日志
 ├── service/<name>/run    runit 服务脚本（runsvdir 自动发现）
-└── .nix-profile -> .local/state/nix/profiles/profile
 
 /root/zones/
 ├── bin/zone-daemon       单一二进制（软链 zonectl / clean-restart）
@@ -255,6 +251,7 @@ zone-daemon restart
 | `go/zone.go` | `Zone` 模型、`zoneRegistry`（名字↔ID 持久化）、zone 目录创建、`addZone`/`startAll` |
 | `go/net.go` | holder 网络（br0 / uplink / nftables SNAT）与每 zone netns/veth 配置 |
 | `go/zoneexec.go` | 以 `__zone-exec` 方式拉起 zone 进程：`zoneEnv`/`zoneCmd`/`execInZone`、按 uid 清理/杀进程 |
+| `go/apt.go` | root 侧共享 apt 助手（`/run/zone-apt.sock`）与 zone 侧 `__apt-client` |
 | `go/exec.go` | `__zone-exec` 内部实现：加入 cgroup → setns → setuid/gid → ambient CAP_NET_BIND_SERVICE → Landlock → exec |
 | `go/netns.go` | 无 keeper 的 netns 创建（`__mknetns` + SCM_RIGHTS fd 回传） |
 | `go/nft.go` | nftables SNAT + FORWARD 规则（holder 与 pod netns，按网段唯一表名） |
@@ -272,9 +269,9 @@ zone-daemon restart
 | `go/client.go` | `zonectl` 客户端 + PTY enter + restart |
 | `go/util.go` | 共享小工具：大小解析/格式化、默认限额、OOM 事件记录 |
 | `go/go.mod` / `go/go.sum` | 依赖：netlink / netns / miekg/dns / nftables / creack/pty / x/sys |
-| `files/entrypoint.sh` | 容器入口：同步种子、修 `/etc/nix/nix.conf`、建 `/lib64` loader、exec runsvdir |
-| `files/service/*/run` | runit 服务：keepalive / nix-daemon / zone-network |
-| `Containerfile` | 构建镜像（nixos/nix + runit + 编译出的 zone-daemon） |
+| `files/entrypoint.sh` | 容器入口：同步种子、清理旧服务、ldconfig、exec runsvdir |
+| `files/service/*/run` | runit 服务：keepalive / zone-network |
+| `Containerfile` | 构建镜像（ubuntu:26.04 + runit + ripgrep + 编译出的 zone-daemon） |
 | `deploy/sandbox-dev.yaml` | k8s 部署参考 |
 
 

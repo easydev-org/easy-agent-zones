@@ -240,9 +240,9 @@ const zoneReadmeText = `# Zone 使用说明
 - $HOME/tmp：临时目录，TMPDIR 指向这里。
 - $HOME/service：常驻服务目录，由 runit 管理。
 - $HOME/logs：服务和进程日志目录。
-- $HOME/.nix-profile：当前 Zone 的 Nix profile，已在 PATH 中。
 - $HOME/bin：个人可执行文件目录，已在 PATH 中。
-- $HOME/README.md：本说明文件。
+- $HOME/README.md：本说明文件（只读，禁止修改；通过控制面 tools 无法写入）。
+- $HOME/DEVELOP.md：写给维护者、开发者的开发指南，可读可写。
 
 不要把重要文件写到 $HOME 之外。Zone 只能写入自己的 $HOME。
 
@@ -290,30 +290,28 @@ Zone 内已提供 runsvdir、runsv、sv 等 runit 工具，不需要自行安装
 - 可用 sv status <dir>、sv start <dir>、sv stop <dir>、sv restart <dir> 管理服务。
 - 如需长期禁用某个服务，可在服务目录创建 down 文件。
 
-## 5. Nix 与安装软件
+## 5. apt 与安装软件
 
-- /nix/store 在所有 Zone 之间共享，nix-daemon 也是共享的。
-- 每个 Zone 使用自己的 profile：$HOME/.nix-profile；不要修改全局 profile。
-- NIX_REMOTE=daemon 已设置，Nix 通过共享 nix-daemon 访问 /nix/store；nix profile add 下载包使用共享 nix-daemon 的部署级代理配置，不需要在 zone 内设置代理。
+- Pod 的根用户态（Ubuntu 26.04）在 PVC 上持久化，所有 Zone 共享同一份 /usr、/var/lib/dpkg 和 /var/lib/apt。
+- 任意 Zone 通过 apt-get / apt 安装的包，所有 Zone 都能直接使用；卸载同理（共享状态）。
+- Zone 不能直接写系统目录，apt-get / apt / apt-cache 已由系统包装为共享的 pod apt 服务；安装由 root 侧执行，使用部署级代理配置，不需要在 Zone 内设置代理。
 
 在当前 Zone 内安装包：
 
-    nix profile add --no-warn-dirty --profile "$HOME/.nix-profile" nixpkgs#<package>
+    apt-get update
+    apt-get install -y <package>
 
-查看当前 Zone 已安装的包：
+查看 / 卸载：
 
-    nix profile list --profile "$HOME/.nix-profile"
-
-卸载：
-
-    nix profile remove --profile "$HOME/.nix-profile" <name>
+    apt list --installed
+    apt-get remove <package>
 
 要点：
 
-- 安装后的命令位于 $HOME/.nix-profile/bin，该目录已在 PATH 中。
-- 多个 Zone 安装同一个包时，/nix/store 中的 store path 只下载/保存一份，不会重复占用磁盘。
-- profile 和 generation 保存在各自 $HOME 内，互不影响。
-- Zone 内直接联网的命令不预置代理；如需代理请在命令中动态指定。nix profile add 的下载由 nix-daemon 处理，不使用 zone 的代理环境变量。
+- 只允许安装 Ubuntu 仓库中的包名；不支持本地 .deb、URL、路径参数，也不支持 -o/-c 等选项。
+- 安装后的命令位于 /usr/bin 等系统目录，已在 PATH 中。
+- 不要直接修改 /usr、/var/lib/dpkg 等系统目录；所有安装/卸载请通过 apt-get / apt。
+- Zone 内直接联网的命令不预置代理；如需代理请在命令中动态指定。apt 的下载由共享 apt 服务处理，不使用 Zone 的代理环境变量。
 
 ## 6. 资源限制
 
@@ -325,11 +323,11 @@ Zone 内已提供 runsvdir、runsv、sv 等 runit 工具，不需要自行安装
 
 ## 7. 工具链与环境
 
-- PATH 包含 $HOME/.nix-profile/bin、$HOME/bin、系统 Nix profile 和系统工具目录。
+- PATH 包含 $HOME/bin、系统工具目录（/opt/zones/bin、/usr/local/bin、/usr/bin 等）。
 - TMPDIR=$HOME/tmp。
-- 需要额外命令行工具时，可用 nix profile 安装到自己的 profile，或把可执行文件放入 $HOME/bin。
-- 不要修改共享的 /nix/store 内容。
-- .bashrc 只保留基础环境变量（PATH、NIX_REMOTE、TMPDIR、no_proxy），不会预置代理。
+- 需要额外命令行工具时，可用 apt-get install 安装到共享 pod，或把可执行文件放入 $HOME/bin。
+- 不要直接修改共享的 /usr、/var/lib/dpkg、/var/lib/apt。
+- .bashrc 只保留基础环境变量（PATH、TMPDIR、no_proxy），不会预置代理。
 - 不要尝试访问控制 socket、其他 Zone 的私有数据或宿主机控制面；控制面 socket 仅 root 可访问。
 
 ## 8. 快速检查
@@ -416,12 +414,35 @@ func createZoneDir(z *Zone) error {
 	} else {
 		migrateLegacyBashrc(bashrc, uid)
 	}
-	return ensureZoneReadme(z)
+	if err := ensureZoneReadme(z); err != nil {
+		return err
+	}
+	return ensureZoneDevelop(z)
+}
+
+const zoneDevelopText = `# DEVELOP.md
+
+这是当前 Zone 的开发说明文件（类似 AGENTS.md），写给维护者和开发者，可读可写。
+
+- 在这里记录你的仓库约定、常用命令、测试方法、架构说明和注意事项。
+- 每个 Git 仓库也应同时维护两份说明：README.md 写给使用者（使用指导），DEVELOP.md 写给维护者/开发者（开发指南）。
+- 修改项目时请同步更新对应的 README.md 与 DEVELOP.md。
+`
+
+func ensureZoneDevelop(z *Zone) error {
+	develop := filepath.Join(z.Dir(), "DEVELOP.md")
+	if _, err := os.Stat(develop); err == nil {
+		return nil
+	}
+	if err := os.WriteFile(develop, []byte(zoneDevelopText), 0o644); err != nil {
+		return err
+	}
+	_ = os.Chown(develop, z.UID(), z.UID())
+	return nil
 }
 
 func defaultZoneBashrc() string {
-	return "export PATH=\"$HOME/.nix-profile/bin:$HOME/bin:" + zoneEnvPath + "\"\n" +
-		"export NIX_REMOTE=daemon\n" +
+	return "export PATH=\"$HOME/bin:" + zoneEnvPath + "\"\n" +
 		"export TMPDIR=\"$HOME/tmp\"\n" +
 		"export no_proxy=\"" + defaultNoProxy + "," + zoneDomain() + "\"\n"
 }
@@ -435,30 +456,32 @@ func migrateLegacyBashrc(path string, uid int) {
 		return
 	}
 	lines := strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
-	if len(lines) < 3 || !strings.HasPrefix(lines[0], "export PATH=\"$HOME/.nix-profile/bin:$HOME/bin:") {
+	if len(lines) < 2 || !strings.HasPrefix(lines[0], "export PATH=\"$HOME/.nix-profile/bin:$HOME/bin:") {
 		return
 	}
-	end := len(lines)
-	if end >= 1 && strings.HasPrefix(lines[end-1], "export no_proxy=\"") && strings.HasSuffix(lines[end-1], "\"") {
-		end--
-	}
-	if end < 3 || lines[end-2] != "export NIX_REMOTE=daemon" || lines[end-1] != "export TMPDIR=\"$HOME/tmp\"" {
+	// Old Nix template (possibly with legacy proxy lines): rewrite to the
+	// current Ubuntu template, keeping the file only when it matches our shape.
+	if lines[len(lines)-1] != "export no_proxy=\""+defaultNoProxy+","+zoneDomain()+"\"" &&
+		!strings.HasPrefix(lines[len(lines)-1], "export no_proxy=\"") {
 		return
 	}
-	middle := lines[1 : end-2]
-	for _, line := range middle {
-		if !(strings.HasPrefix(line, "export http_proxy=") ||
-			strings.HasPrefix(line, "export https_proxy=") ||
-			strings.HasPrefix(line, "export no_proxy=")) {
-			return
+	// Strip the old proxy lines and NIX_REMOTE; bail on hand-edited content.
+	ok := true
+	for _, line := range lines[1:] {
+		if line == "export NIX_REMOTE=daemon" || line == "export TMPDIR=\"$HOME/tmp\"" ||
+			strings.HasPrefix(line, "export no_proxy=\"") ||
+			strings.HasPrefix(line, "export http_proxy=") ||
+			strings.HasPrefix(line, "export https_proxy=") {
+			continue
 		}
+		ok = false
+		break
 	}
-	if len(middle) == 0 && len(lines) == 4 && strings.HasPrefix(lines[3], "export no_proxy=\"") {
-		// Current template; keep hand-edited no_proxy values, but repair the
-		// malformed comma placement from the first migration.
-		if string(b) == defaultZoneBashrc() || !strings.Contains(lines[3], `,"`) {
-			return
-		}
+	if !ok {
+		return
+	}
+	if string(b) == defaultZoneBashrc() {
+		return
 	}
 	if err := os.WriteFile(path, []byte(defaultZoneBashrc()), 0o644); err == nil {
 		_ = os.Chmod(path, 0o644)
@@ -473,7 +496,6 @@ func zoneEnv(z *Zone) []string {
 		"HOME=" + dir,
 		"PATH=" + zoneLocalPath(dir),
 		"TERM=" + getenvDefault("TERM", "xterm-256color"),
-		"NIX_REMOTE=daemon",
 		"TMPDIR=" + filepath.Join(dir, "tmp"),
 		"ZONE_NAME=" + z.Name,
 		"ZONE_DOMAIN=" + domain,

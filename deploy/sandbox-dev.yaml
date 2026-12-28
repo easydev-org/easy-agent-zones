@@ -2,8 +2,11 @@
 # 镜像由 GitHub Actions 构建并发布到 ghcr：
 #   ghcr.io/easydev-org/easy-agent-zones:latest
 # 需要：PVC dev-nix（workspace-local）、ConfigMap dev-nix-scripts（seed.sh）
-# 首次：seed-nix initContainer 把镜像 /nix 拷到 PVC；entrypoint 把镜像内的 zone-daemon
-# 同步到 /root/zones/bin 并补齐 /etc/service（keepalive / nix-daemon / zone-network）。
+# 首次：seed-nix initContainer 把镜像的 Ubuntu 用户态（/usr、/var/lib/dpkg、/var/lib/apt、
+# /var/cache/apt、/etc/apt、/etc/alternatives）拷到 PVC；entrypoint 把镜像内的
+# zone-daemon 同步到 /root/zones/bin 并补齐 /etc/service（keepalive / zone-network）。
+# 所有 zone 共享 pod 的 Ubuntu 26.04 根用户态，通过 root 侧 apt 助手执行 apt-get/apt，
+# 装的包在 PVC 上持久化，pod 重启后不丢，所有 zone 都能使用。
 # 注意：cgroup v2 真实限额需要 SYS_ADMIN（把 /sys/fs/cgroup 重新挂载为可写并创建
 # per-zone 子 cgroup），当前 sandbox 命名空间的 sandbox-pod-security 策略禁止 SYS_ADMIN，
 # 因此在该命名空间内会用不了真实限额（daemon 会检测到并禁用）；在没有该策略的环境
@@ -43,11 +46,9 @@ spec:
     - name: HOME
       value: /root
     - name: PATH
-      value: /root/bin:/root/.nix-profile/bin:/nix/var/nix/profiles/zones/bin:/nix/var/nix/profiles/default/bin:/nix/var/nix/profiles/default/sbin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+      value: /root/bin:/opt/zones/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     - name: LD_LIBRARY_PATH
       value: /usr/lib/x86_64-linux-gnu
-    - name: NIX_SSL_CERT_FILE
-      value: /nix/var/nix/profiles/default/etc/ssl/certs/ca-bundle.crt
     resources:
       requests:
         cpu: "8"
@@ -65,15 +66,32 @@ spec:
       capabilities:
         add: [NET_ADMIN, NET_RAW]
     volumeMounts:
-    # Mount only the Nix store and var tree under /nix. Mounting the whole PVC
-    # root at /nix would also expose the PVC's sibling home/root/service dirs
-    # as /nix/home etc.
+    # Shared pod userland and apt state (PVC). /usr must be writable so the
+    # root-side apt helper can install packages shared by all zones.
+    # Shared pod userland and apt state (PVC). /usr is mounted whole so every
+    # package installed by the root-side apt helper persists and is shared by
+    # all zones; entrypoint and wrappers live under /opt/zones.
     - name: nix
-      mountPath: /nix/store
-      subPath: store
+      mountPath: /usr
+      subPath: usr
     - name: nix
-      mountPath: /nix/var
-      subPath: var
+      mountPath: /var/lib/dpkg
+      subPath: var/lib/dpkg
+    - name: nix
+      mountPath: /var/lib/apt
+      subPath: var/lib/apt
+    - name: nix
+      mountPath: /var/cache/apt
+      subPath: var/cache/apt
+    - name: nix
+      mountPath: /etc/apt
+      subPath: etc/apt
+    - name: nix
+      mountPath: /etc/alternatives
+      subPath: etc/alternatives
+    - name: nix
+      mountPath: /etc/ssl
+      subPath: etc/ssl
     - name: nix
       mountPath: /root
       subPath: root
