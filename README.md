@@ -41,6 +41,7 @@ runsvdir (PID 1)
 | `127.0.0.1:<port>` | 自己 zone 的服务（loopback 独立） |
 | `10.200.0.1:53` | 网关 DNS（`<name>.<ZONE_DOMAIN>` → `10.200.0.1`） |
 | `10.200.0.1:80` + `Host: 8080--web.zonelocal` | 经网关访问 zone `web` 的 8080 |
+| `http://8080--web.zonelocal` | 等价写法：在 zone 本地 8080 端口开启服务后，通过 `<port>--<zonename>.zonelocal` 经网关访问 |
 | `10.200.0.1:80` + `Host: 10.200.0.1` 等 IP 字面量 | ❌ 403（禁止以 IP 访问网关，必须用 zone 域名） |
 | 直连 `10.200.2.2:8080`（其他 zone IP） | ❌ bridge port isolation 阻断 |
 | 访问 `172.18.x.x` / 外网 | 经 uplink + SNAT 出网 |
@@ -127,6 +128,8 @@ zone 的标识是**名字**（不是编号）。名字规则：小写字母、�
 `zone1`、`zone-001`、`zone2`、`zone-002` 都不会命中。
 
 zone 内环境变量：`ZONE_NAME=<name>`、`ZONE_DOMAIN=<domain>`、`ZONE_FQDN=<name>.<domain>`、`HOME=/home/<name>`。
+
+访问其他 zone 的服务时使用 `<port>--<zone>.<ZONE_DOMAIN>`（默认 `<port>--<zone>.zonelocal`）；例如本 zone 在 8080 端口启动服务后，可用 `http://8080--<zonename>.zonelocal` 访问。`.bashrc` 只保留 `PATH`、`NIX_REMOTE`、`TMPDIR` 和不走代理的 `no_proxy`（包含当前 zone 域名后缀），不预置 `http_proxy`/`https_proxy`，需要代理时在命令中动态指定。
 
 ### 资源限制（内存 / CPU / 进程数，cgroup v2 真实限制）
 

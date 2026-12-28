@@ -268,7 +268,8 @@ func createZoneDir(z *Zone) error {
 func defaultZoneBashrc() string {
 	return "export PATH=\"$HOME/.nix-profile/bin:$HOME/bin:" + zoneEnvPath + "\"\n" +
 		"export NIX_REMOTE=daemon\n" +
-		"export TMPDIR=\"$HOME/tmp\"\n"
+		"export TMPDIR=\"$HOME/tmp\"\n" +
+		"export no_proxy=\"" + defaultNoProxy + "," + zoneDomain() + "\"\n"
 }
 
 // migrateLegacyBashrc removes the old deployment-wide proxy block from the
@@ -280,20 +281,28 @@ func migrateLegacyBashrc(path string, uid int) {
 		return
 	}
 	lines := strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
-	if len(lines) < 3 ||
-		!strings.HasPrefix(lines[0], "export PATH=\"$HOME/.nix-profile/bin:$HOME/bin:") ||
-		lines[len(lines)-2] != "export NIX_REMOTE=daemon" ||
-		lines[len(lines)-1] != "export TMPDIR=\"$HOME/tmp\"" {
+	if len(lines) < 3 || !strings.HasPrefix(lines[0], "export PATH=\"$HOME/.nix-profile/bin:$HOME/bin:") {
 		return
 	}
-	middle := lines[1 : len(lines)-2]
-	if len(middle) == 0 {
+	end := len(lines)
+	if end >= 1 && strings.HasPrefix(lines[end-1], "export no_proxy=\"") && strings.HasSuffix(lines[end-1], "\"") {
+		end--
+	}
+	if end < 3 || lines[end-2] != "export NIX_REMOTE=daemon" || lines[end-1] != "export TMPDIR=\"$HOME/tmp\"" {
 		return
 	}
+	middle := lines[1 : end-2]
 	for _, line := range middle {
 		if !(strings.HasPrefix(line, "export http_proxy=") ||
 			strings.HasPrefix(line, "export https_proxy=") ||
 			strings.HasPrefix(line, "export no_proxy=")) {
+			return
+		}
+	}
+	if len(middle) == 0 && len(lines) == 4 && strings.HasPrefix(lines[3], "export no_proxy=\"") {
+		// Current template; keep hand-edited no_proxy values, but repair the
+		// malformed comma placement from the first migration.
+		if string(b) == defaultZoneBashrc() || !strings.Contains(lines[3], `,"`) {
 			return
 		}
 	}
@@ -318,6 +327,7 @@ func zoneEnv(z *Zone) []string {
 		fmt.Sprintf("ZONE_MEMORY_MAX=%d", z.MemoryMax),
 		fmt.Sprintf("ZONE_CPU_MAX=%g", z.CPUMax),
 		fmt.Sprintf("ZONE_PIDS_MAX=%d", z.PidsMax),
+		"no_proxy=" + defaultNoProxy + "," + domain,
 	}
 	return env
 }
