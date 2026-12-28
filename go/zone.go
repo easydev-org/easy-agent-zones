@@ -226,6 +226,160 @@ func (r *zoneRegistry) load() error {
 
 // ---------- zone filesystem ----------
 
+const zoneReadmeName = "README.zone.md"
+
+// zoneReadmeText is shared by every zone through a symlink, so the content is
+// always identical and stored once.
+const zoneReadmeText = `# Zone 使用说明
+
+这是一个隔离的 Zone 工作区。你的所有项目文件、配置、日志和常驻服务都应放在当前 HOME 目录中。
+
+## 1. 目录
+
+- $HOME：当前 Zone 的根目录，形如 /home/<zone>。
+- $HOME/tmp：临时目录，TMPDIR 指向这里。
+- $HOME/service：常驻服务目录，由 runit 管理。
+- $HOME/logs：服务和进程日志目录。
+- $HOME/.nix-profile：当前 Zone 的 Nix profile，已在 PATH 中。
+- $HOME/bin：个人可执行文件目录，已在 PATH 中。
+- $HOME/README.md：本说明文件。
+
+不要把重要文件写到 $HOME 之外。Zone 只能写入自己的 $HOME。
+
+## 2. 文件权限与隔离
+
+- 每个 Zone 使用独立 UID，并由 Landlock 限制文件写入范围。
+- 整个系统文件树通常可读、可执行，但只有当前 Zone 的 $HOME 允许写入。
+- /dev 允许读写，用于常规设备访问。
+- /tmp 可以读取其中权限允许的文件，但不能写入；临时文件请放在 $HOME/tmp。
+- 其他 Zone 的文件可能可读，但不属于你，不要修改或依赖其内部布局。
+- 进程环境已设置 HOME、TMPDIR、ZONE_NAME、ZONE_DOMAIN、ZONE_FQDN 等变量。
+- 需要持久保存的内容必须放在 $HOME 内。
+
+## 3. 网络与访问其他 Zone
+
+- 每个 Zone 有独立的网络命名空间，Zone 之间不能通过 IP 直接互连。
+- 当前 Zone 的域名由环境变量 ZONE_FQDN 提供，私有域名后缀由环境变量 ZONE_DOMAIN 提供。
+- 访问其他 Zone 的服务时使用 http://<port>--<zone>.<ZONE_DOMAIN>（默认后缀下即 http://<port>--<zone>.zonelocal）。
+- 例如：在当前 Zone 的 8080 端口启动服务后，可以用 http://8080--<当前zone>.<ZONE_DOMAIN> 访问。
+- 网关根据请求的域名转发到对应 Zone，请使用域名而不是硬编码 IP。
+- 监听服务时建议绑定 0.0.0.0，不要只绑定 127.0.0.1，否则网关无法访问。
+- 环境变量 no_proxy 已包含 localhost、私有网段、.svc、.svc.cluster.local 以及当前 ZONE_DOMAIN，访问本地服务不会走代理。
+- 不会预置 http_proxy / https_proxy；需要代理时请在命令中动态指定，例如 https_proxy=http://proxy:7890 <command>。
+
+## 4. 常驻服务
+
+Zone 内已提供 runsvdir、runsv、sv 等 runit 工具，不需要自行安装。
+
+添加服务：
+
+    mkdir -p "$HOME/service/my-service"
+    cat > "$HOME/service/my-service/run" <<'EOF'
+    #!/bin/sh
+    cd "$HOME"
+    exec <你的命令>
+    EOF
+    chmod +x "$HOME/service/my-service/run"
+
+要点：
+
+- 每个服务使用 $HOME/service/<name>/run 作为启动脚本，且必须可执行。
+- 服务进程退出后由 runit 自动重启。
+- 日志建议写入 $HOME/logs/<name>.log。
+- 有服务时，Zone 的 runsvdir 会按需启动并管理该目录下的服务。
+- 可用 sv status <dir>、sv start <dir>、sv stop <dir>、sv restart <dir> 管理服务。
+- 如需长期禁用某个服务，可在服务目录创建 down 文件。
+
+## 5. Nix 与安装软件
+
+- /nix/store 在所有 Zone 之间共享，nix-daemon 也是共享的。
+- 每个 Zone 使用自己的 profile：$HOME/.nix-profile；不要修改全局 profile。
+- NIX_REMOTE=daemon 已设置，Nix 通过共享 nix-daemon 访问 /nix/store。
+
+在当前 Zone 内安装包：
+
+    nix profile add --no-warn-dirty --profile "$HOME/.nix-profile" nixpkgs#<package>
+
+查看当前 Zone 已安装的包：
+
+    nix profile list --profile "$HOME/.nix-profile"
+
+卸载：
+
+    nix profile remove --profile "$HOME/.nix-profile" <name>
+
+要点：
+
+- 安装后的命令位于 $HOME/.nix-profile/bin，该目录已在 PATH 中。
+- 多个 Zone 安装同一个包时，/nix/store 中的 store path 只下载/保存一份，不会重复占用磁盘。
+- profile 和 generation 保存在各自 $HOME 内，互不影响。
+- Zone 默认没有代理；需要代理时在命令中动态指定，例如 https_proxy=http://proxy:7890 nix profile add ...
+
+## 6. 资源限制
+
+- 每个 Zone 受 cgroup v2 限制，包括内存、CPU 和 PID 数量。
+- 这些限制由部署方配置，可能随时调整。
+- 运行重型任务前请考虑当前 Zone 的资源上限。
+- 当前部署可能不提供磁盘配额，但不要滥用共享磁盘空间。
+- 内存或 CPU 达到限制时，进程可能变慢或被终止。
+
+## 7. 工具链与环境
+
+- PATH 包含 $HOME/.nix-profile/bin、$HOME/bin、系统 Nix profile 和系统工具目录。
+- TMPDIR=$HOME/tmp。
+- 需要额外命令行工具时，可用 nix profile 安装到自己的 profile，或把可执行文件放入 $HOME/bin。
+- 不要修改共享的 /nix/store 内容。
+- .bashrc 只保留基础环境变量（PATH、NIX_REMOTE、TMPDIR、no_proxy），不会预置代理。
+- 不要尝试访问控制 socket、其他 Zone 的私有数据或宿主机控制面；控制面 socket 仅 root 可访问。
+
+## 8. 快速检查
+
+    pwd
+    echo "$HOME"
+    echo "$ZONE_NAME"
+    echo "$ZONE_FQDN"
+    echo "$TMPDIR"
+    ls -la "$HOME"
+
+遇到权限、网络或服务问题时，先检查：
+
+1. 文件是否写入 $HOME；
+2. 服务是否监听 0.0.0.0；
+3. 是否通过正确的 Zone 域名访问；
+4. 是否触发了内存、CPU 或 PID 限制；
+5. 服务日志是否在 $HOME/logs 中。
+`
+
+func ensureZoneReadme(z *Zone) error {
+	shared := filepath.Join(zonesRoot, zoneReadmeName)
+	if err := os.MkdirAll(zonesRoot, 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(shared, []byte(zoneReadmeText), 0o644); err != nil {
+		return err
+	}
+	if err := os.Chmod(shared, 0o644); err != nil {
+		return err
+	}
+	link := filepath.Join(z.Dir(), "README.md")
+	if fi, err := os.Lstat(link); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			if target, err := os.Readlink(link); err == nil && target == shared {
+				return nil
+			}
+		}
+		if fi.IsDir() {
+			return fmt.Errorf("zone %s: %s is a directory", z.Name, link)
+		}
+		_ = os.Remove(link)
+	}
+	if err := os.Symlink(shared, link); err != nil {
+		return err
+	}
+	_ = os.Lchown(link, z.UID(), z.UID())
+	return nil
+}
+
 func createZoneDir(z *Zone) error {
 	dir := z.Dir()
 	uid := z.UID()
@@ -262,7 +416,7 @@ func createZoneDir(z *Zone) error {
 	} else {
 		migrateLegacyBashrc(bashrc, uid)
 	}
-	return nil
+	return ensureZoneReadme(z)
 }
 
 func defaultZoneBashrc() string {

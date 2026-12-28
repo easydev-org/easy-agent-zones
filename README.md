@@ -165,6 +165,30 @@ zone 内环境变量：`ZONE_NAME=<name>`、`ZONE_DOMAIN=<domain>`、`ZONE_FQDN=
   - 运维侧：`zonectl oomlog <zone> [lines]`、`zonectl limits <zone>`（附 `current/peak/cpu/pids/oom_kills`）、
     `kubectl -n sandbox logs dev -c dev`（`[zone-daemon] ... OOM: cgroup zone ...`）
 
+### 在 zone 内用 Nix 安装软件
+
+每个 zone 共享只读 `/nix/store` 和同一个 `nix-daemon`，但各自拥有独立的 `$HOME/.nix-profile`。因此 zone 里可以直接用 `nix profile` 安装自己的包，不需要、也不要修改全局 profile：
+
+```sh
+# 安装（必须指定当前 zone 的 profile）
+nix profile add --no-warn-dirty --profile "$HOME/.nix-profile" nixpkgs#<package>
+
+# 查看当前 zone 已安装的包
+nix profile list --profile "$HOME/.nix-profile"
+
+# 卸载
+nix profile remove --profile "$HOME/.nix-profile" <name>
+```
+
+说明：
+
+- 安装后的命令在 `$HOME/.nix-profile/bin`，该目录已包含在 `PATH` 中。
+- `/nix/store` 在所有 zone 之间共享；多个 zone 安装同一个包时，store path 只保存/下载一份，不会重复占用磁盘。
+- `NIX_REMOTE=daemon` 已在 zone 环境中设置，包下载由共享 `nix-daemon` 处理。
+- zone 默认不预置 `http_proxy` / `https_proxy`；如果某些 Flake 源或命令需要代理，请在命令中动态指定，例如 `https_proxy=http://... nix profile add ...`。
+- 每个 zone 的 `.bashrc` 只保留基础变量（`PATH`、`NIX_REMOTE`、`TMPDIR`、`no_proxy`），不预置代理。
+- 通过 `nix profile` 安装的包在 `/nix/store` 中共享，但 profile 与 generation 保存在各自 `$HOME` 内，互不影响。
+
 ### zone 域名
 
 默认域名是 **`.zonelocal`**（可通过 `ZONE_DOMAIN` 环境变量/`config.env` 修改，例如 `internal`）。
