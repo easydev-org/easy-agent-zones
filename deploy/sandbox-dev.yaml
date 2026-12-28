@@ -65,8 +65,15 @@ spec:
       capabilities:
         add: [NET_ADMIN, NET_RAW]
     volumeMounts:
+    # Mount only the Nix store and var tree under /nix. Mounting the whole PVC
+    # root at /nix would also expose the PVC's sibling home/root/service dirs
+    # as /nix/home etc.
     - name: nix
-      mountPath: /nix
+      mountPath: /nix/store
+      subPath: store
+    - name: nix
+      mountPath: /nix/var
+      subPath: var
     - name: nix
       mountPath: /root
       subPath: root

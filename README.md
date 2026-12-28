@@ -91,7 +91,7 @@ Containerfile 里不包含任何私有域名/代理地址，构建不需要代�
 
 ## 运行（k8s）
 
-见 `deploy/sandbox-dev.yaml`：一个 PVC（subPath 挂 `/nix`、`/root`、`/etc/service`、`/home`）+ 一个 pod，
+见 `deploy/sandbox-dev.yaml`：一个 PVC（subPath 挂 `/nix/store`、`/nix/var`、`/root`、`/etc/service`、`/home`）+ 一个 pod，
 镜像直接使用 ghcr 上的 `ghcr.io/easydev-org/easy-agent-zones:latest`。
 首次启动时 `seed-nix` initContainer 把镜像里的 `/nix` 拷到 PVC；`entrypoint.sh` 每次启动把镜像内的
 `/root/zones/bin/zone-daemon` 种子同步到 PVC，并补齐 `/etc/service`（keepalive / nix-daemon / zone-network）。
