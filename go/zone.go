@@ -265,7 +265,7 @@ const zoneReadmeText = `# Zone 使用说明
 - 网关根据请求的域名转发到对应 Zone，请使用域名而不是硬编码 IP。
 - 监听服务时建议绑定 0.0.0.0，不要只绑定 127.0.0.1，否则网关无法访问。
 - 环境变量 no_proxy 已包含 localhost、私有网段、.svc、.svc.cluster.local 以及当前 ZONE_DOMAIN，访问本地服务不会走代理。
-- 不会预置 http_proxy / https_proxy；需要代理时请在命令中动态指定，例如 https_proxy=http://proxy:7890 <command>。
+- 不会预置 http_proxy / https_proxy；zone 内直接联网的命令（如 curl、wget）如需代理，请在命令中动态指定，例如 https_proxy=http://proxy:7890 <command>。
 
 ## 4. 常驻服务
 
@@ -294,7 +294,7 @@ Zone 内已提供 runsvdir、runsv、sv 等 runit 工具，不需要自行安装
 
 - /nix/store 在所有 Zone 之间共享，nix-daemon 也是共享的。
 - 每个 Zone 使用自己的 profile：$HOME/.nix-profile；不要修改全局 profile。
-- NIX_REMOTE=daemon 已设置，Nix 通过共享 nix-daemon 访问 /nix/store。
+- NIX_REMOTE=daemon 已设置，Nix 通过共享 nix-daemon 访问 /nix/store；nix profile add 下载包使用共享 nix-daemon 的部署级代理配置，不需要在 zone 内设置代理。
 
 在当前 Zone 内安装包：
 
@@ -313,7 +313,7 @@ Zone 内已提供 runsvdir、runsv、sv 等 runit 工具，不需要自行安装
 - 安装后的命令位于 $HOME/.nix-profile/bin，该目录已在 PATH 中。
 - 多个 Zone 安装同一个包时，/nix/store 中的 store path 只下载/保存一份，不会重复占用磁盘。
 - profile 和 generation 保存在各自 $HOME 内，互不影响。
-- Zone 默认没有代理；需要代理时在命令中动态指定，例如 https_proxy=http://proxy:7890 nix profile add ...
+- Zone 内直接联网的命令不预置代理；如需代理请在命令中动态指定。nix profile add 的下载由 nix-daemon 处理，不使用 zone 的代理环境变量。
 
 ## 6. 资源限制
 

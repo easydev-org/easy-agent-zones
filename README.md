@@ -184,8 +184,8 @@ nix profile remove --profile "$HOME/.nix-profile" <name>
 
 - 安装后的命令在 `$HOME/.nix-profile/bin`，该目录已包含在 `PATH` 中。
 - `/nix/store` 在所有 zone 之间共享；多个 zone 安装同一个包时，store path 只保存/下载一份，不会重复占用磁盘。
-- `NIX_REMOTE=daemon` 已在 zone 环境中设置，包下载由共享 `nix-daemon` 处理。
-- zone 默认不预置 `http_proxy` / `https_proxy`；如果某些 Flake 源或命令需要代理，请在命令中动态指定，例如 `https_proxy=http://... nix profile add ...`。
+- `NIX_REMOTE=daemon` 已在 zone 环境中设置；`nix profile add` 下载包由共享 `nix-daemon` 处理，使用部署级代理配置（`/root/zones/config.env` 的 `ZONE_PROXY`），不需要在 zone 内设置代理。
+- zone 内直接访问公网的命令（如 `curl`、`wget`、直接拉取 flake 源）不预置 `http_proxy` / `https_proxy`；如果这些命令需要代理，请在命令中动态指定，例如 `https_proxy=http://... curl ...`。
 - 每个 zone 的 `.bashrc` 只保留基础变量（`PATH`、`NIX_REMOTE`、`TMPDIR`、`no_proxy`），不预置代理。
 - 通过 `nix profile` 安装的包在 `/nix/store` 中共享，但 profile 与 generation 保存在各自 `$HOME` 内，互不影响。
 
