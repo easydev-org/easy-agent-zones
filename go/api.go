@@ -334,7 +334,7 @@ func (d *Daemon) apiExec(c net.Conn, req *apiRequest) {
 		cwd = z.Dir()
 	}
 	var out, errb strings.Builder
-	rc, err := d.execInZone(z, cwd, req.Cmd, 0, &out, &errb)
+	rc, err := d.execInZoneReadOnly(z, cwd, req.Cmd, 0, &out, &errb, req.ReadOnly)
 	if err != nil {
 		writeJSON(c, apiResponse{OK: false, Error: err.Error()})
 		return

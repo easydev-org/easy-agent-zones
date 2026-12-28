@@ -17,12 +17,13 @@ import (
 // capabilities and Landlock all happen in the final process image right before
 // exec, exactly like the old C zone-exec.
 type zoneExecArgs struct {
-	Zone   string
-	Cwd    string
-	UID    int
-	GID    int
-	Netfd  int
-	Cgroup string
+	Zone     string
+	Cwd      string
+	UID      int
+	GID      int
+	Netfd    int
+	Cgroup   string
+	ReadOnly bool
 }
 
 func parseZoneExecArgs(args []string) (*zoneExecArgs, []string, error) {
@@ -66,6 +67,9 @@ func parseZoneExecArgs(args []string) (*zoneExecArgs, []string, error) {
 			}
 			z.Netfd, _ = strconv.Atoi(args[i+1])
 			i += 2
+		case "--readonly":
+			z.ReadOnly = true
+			i++
 		default:
 			return nil, nil, fmt.Errorf("unknown arg: %s", args[i])
 		}
@@ -218,11 +222,20 @@ func zoneExecMain(args []string) int {
 		fmt.Fprintln(os.Stderr, "zone-exec: landlock add /:", err)
 		return 1
 	}
-	if err := addPath(z.Zone, handled); err != nil {
-		fmt.Fprintln(os.Stderr, "zone-exec: landlock add zone:", err)
-		return 1
+	if z.ReadOnly {
+		// Read-only shell: no writable path under the zone (or anywhere else)
+		// is allowed. Only the standard character devices stay writable so
+		// ordinary redirections to /dev/null and terminal helpers work.
+		for _, dev := range []string{"/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom", "/dev/tty", "/dev/ptmx"} {
+			_ = addPath(dev, uint64(llReadFile|llWriteFile))
+		}
+	} else {
+		if err := addPath(z.Zone, handled); err != nil {
+			fmt.Fprintln(os.Stderr, "zone-exec: landlock add zone:", err)
+			return 1
+		}
+		_ = addPath("/dev", uint64(llReadFile|llReadDir|llWriteFile|llExecute))
 	}
-	_ = addPath("/dev", uint64(llReadFile|llReadDir|llWriteFile|llExecute))
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
 		fmt.Fprintln(os.Stderr, "zone-exec: no_new_privs:", err)
 		return 1
@@ -232,6 +245,12 @@ func zoneExecMain(args []string) int {
 		return 1
 	}
 	unix.Close(fd)
+	if z.ReadOnly {
+		if err := installReadOnlySeccomp(); err != nil {
+			fmt.Fprintln(os.Stderr, "zone-exec: read-only seccomp:", err)
+			return 1
+		}
+	}
 
 	if err := unix.Chdir(z.Cwd); err != nil {
 		fmt.Fprintln(os.Stderr, "zone-exec: chdir:", err)
@@ -268,4 +287,59 @@ func lookPath(name string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("%s: executable file not found in $PATH", name)
+}
+
+// installReadOnlySeccomp blocks syscalls that Landlock does not cover and that
+// could still change state from a read-only shell: metadata chmod/chown/utime/
+// xattr changes, process signalling/ptrace, io_uring, and outbound connect
+// (which could otherwise ask root services such as nix-daemon to write).
+// Only x86_64 is filtered; other architectures rely on Landlock.
+func installReadOnlySeccomp() error {
+	if runtime.GOARCH != "amd64" {
+		return nil
+	}
+	blocked := []uint32{
+		90,  // chmod
+		91,  // fchmod
+		268, // fchmodat
+		452, // fchmodat2
+		92,  // chown
+		93,  // fchown
+		94,  // lchown
+		260, // fchownat
+		132, // utime
+		235, // utimes
+		261, // futimesat
+		280, // utimensat
+		188, // setxattr
+		189, // lsetxattr
+		190, // fsetxattr
+		197, // removexattr
+		198, // lremovexattr
+		199, // fremovexattr
+		62,  // kill
+		101, // ptrace
+		311, // process_vm_writev
+		42,  // connect
+		425, // io_uring_setup
+	}
+	n := len(blocked)
+	insns := make([]unix.SockFilter, 0, n+3)
+	insns = append(insns, unix.SockFilter{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: 0})
+	for i, nr := range blocked {
+		insns = append(insns, unix.SockFilter{
+			Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K,
+			Jt:   uint8(n - i),
+			Jf:   0,
+			K:    nr,
+		})
+	}
+	// Allow all other syscalls; deny with EPERM.
+	insns = append(insns, unix.SockFilter{Code: unix.BPF_RET | unix.BPF_K, K: unix.SECCOMP_RET_ALLOW})
+	insns = append(insns, unix.SockFilter{Code: unix.BPF_RET | unix.BPF_K, K: unix.SECCOMP_RET_ERRNO | uint32(syscall.EPERM)})
+	prog := unix.SockFprog{Len: uint16(len(insns)), Filter: &insns[0]}
+	if _, _, errno := unix.Syscall(unix.SYS_PRCTL, unix.PR_SET_SECCOMP, unix.SECCOMP_MODE_FILTER, uintptr(unsafe.Pointer(&prog))); errno != 0 {
+		return errno
+	}
+	return nil
 }

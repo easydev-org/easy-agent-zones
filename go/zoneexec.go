@@ -20,6 +20,10 @@ import (
 // environment so callers (the socket API) can pass a small whitelist without
 // inheriting the daemon's environment.
 func (d *Daemon) zoneCmd(z *Zone, cwd string, argv []string, extraEnv ...string) (*exec.Cmd, error) {
+	return d.zoneCmdReadOnly(z, cwd, argv, false, extraEnv...)
+}
+
+func (d *Daemon) zoneCmdReadOnly(z *Zone, cwd string, argv []string, readOnly bool, extraEnv ...string) (*exec.Cmd, error) {
 	if err := d.ensureZoneNet(z); err != nil {
 		return nil, err
 	}
@@ -33,10 +37,17 @@ func (d *Daemon) zoneCmd(z *Zone, cwd string, argv []string, extraEnv ...string)
 	if cgEnabled {
 		args = append(args, "--cgroup", z.Name)
 	}
+	if readOnly {
+		args = append(args, "--readonly")
+	}
 	args = append(args, "--")
 	args = append(args, argv...)
 	cmd := exec.Command(d.exe, args...)
-	cmd.Env = append(zoneEnv(z), extraEnv...)
+	env := zoneEnv(z)
+	if readOnly {
+		env = append(env, "PYTHONDONTWRITEBYTECODE=1")
+	}
+	cmd.Env = append(env, extraEnv...)
 	cmd.ExtraFiles = []*os.File{f}
 	return cmd, nil
 }
@@ -109,6 +120,10 @@ exec "$@"
 `
 
 func (d *Daemon) execInZone(z *Zone, cwd string, argv []string, timeout time.Duration, stdout, stderr io.Writer) (int, error) {
+	return d.execInZoneReadOnly(z, cwd, argv, timeout, stdout, stderr, false)
+}
+
+func (d *Daemon) execInZoneReadOnly(z *Zone, cwd string, argv []string, timeout time.Duration, stdout, stderr io.Writer, readOnly bool) (int, error) {
 	if cwd == "" {
 		cwd = z.Dir()
 	}
@@ -118,7 +133,7 @@ func (d *Daemon) execInZone(z *Zone, cwd string, argv []string, timeout time.Dur
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
-	cmd, err := d.zoneCmd(z, cwd, argv)
+	cmd, err := d.zoneCmdReadOnly(z, cwd, argv, readOnly)
 	if err != nil {
 		return 1, err
 	}

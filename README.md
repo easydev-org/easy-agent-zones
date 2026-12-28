@@ -165,6 +165,12 @@ zone 内环境变量：`ZONE_NAME=<name>`、`ZONE_DOMAIN=<domain>`、`ZONE_FQDN=
   - 运维侧：`zonectl oomlog <zone> [lines]`、`zonectl limits <zone>`（附 `current/peak/cpu/pids/oom_kills`）、
     `kubectl -n sandbox logs dev -c dev`（`[zone-daemon] ... OOM: cgroup zone ...`）
 
+### 只读 shell（Plan 模式）
+
+`POST /v1/zones/{zone}/procs` 和 socket `exec` 支持 `readOnly: true`（或 JSON 字段 `readonly: true`）。只读进程仍以 zone UID 运行、进入 zone netns 和 cgroup，但 Landlock 只授予整个文件树的读/执行权限，不授予 zone 目录任何写权限（仅 `/dev/null`、`/dev/zero` 等标准字符设备可写）；同时用 seccomp 阻止 `connect`、`chmod`/`chown`/`utime`/xattr、`kill`/`ptrace`、`io_uring` 等 Landlock 未覆盖的修改类系统调用。`python`、`grep`、`rg`、`cat`、`git status`/`diff` 等只读工具可以正常运行，任何文件创建/写入/删除/截断/权限修改或对外连接都会返回 `EPERM`/`EACCES`。
+
+file 模式下，输出文件由 zone-daemon 在 zone 内创建（属主为 zone UID）后以已打开 fd 交给进程，避免只读进程自己写文件；同时设置 `PYTHONDONTWRITEBYTECODE=1`。landlock/seccomp 限制对子进程自动继承。
+
 ### 在 zone 内用 Nix 安装软件
 
 每个 zone 共享只读 `/nix/store` 和同一个 `nix-daemon`，但各自拥有独立的 `$HOME/.nix-profile`。因此 zone 里可以直接用 `nix profile` 安装自己的包，不需要、也不要修改全局 profile：

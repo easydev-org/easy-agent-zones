@@ -20,6 +20,7 @@ type apiRequestExt struct {
 	Rows      int      `json:"rows,omitempty"`
 	Cols      int      `json:"cols,omitempty"`
 	KeepFiles bool     `json:"keep_files,omitempty"`
+	ReadOnly  bool     `json:"readonly,omitempty"`
 	MemoryMax int64    `json:"memory_max,omitempty"`
 	CPUMax    float64  `json:"cpu_max,omitempty"`
 	PidsMax   int64    `json:"pids_max,omitempty"`

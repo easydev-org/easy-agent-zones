@@ -35,6 +35,7 @@ type httpProc struct {
 	Cwd        string
 	Mode       string // stream | file
 	OutputFile string
+	ReadOnly   bool
 	Detached   bool
 	Owner      string
 	StartedAt  time.Time
@@ -123,14 +124,29 @@ func (d *Daemon) startProc(z *Zone, req *procStartRequest) (*httpProc, error) {
 	env := zoneEnvOverrides(z, req.Env)
 	var argv []string
 	var outputFileArg string
+	var outputHandle *os.File
 	if mode == "file" {
 		outputFileArg = outFile
-		argv = append([]string{"sh", "-c", spawnOutputScript, "sh", outFile}, req.Argv...)
+		if req.ReadOnly {
+			// The read-only process cannot create or open its output file. The
+			// daemon prepares the file (inside the zone, owned by the zone) and
+			// hands the process only this already-open write descriptor.
+			outputHandle, err = prepareZoneOutputFile(z, outFile)
+			if err != nil {
+				return nil, err
+			}
+			argv = req.Argv
+		} else {
+			argv = append([]string{"sh", "-c", spawnOutputScript, "sh", outFile}, req.Argv...)
+		}
 	} else {
 		argv = req.Argv
 	}
-	cmd, err := d.zoneCmd(z, cwd, argv, env...)
+	cmd, err := d.zoneCmdReadOnly(z, cwd, argv, req.ReadOnly, env...)
 	if err != nil {
+		if outputHandle != nil {
+			_ = outputHandle.Close()
+		}
 		return nil, err
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -153,6 +169,9 @@ func (d *Daemon) startProc(z *Zone, req *procStartRequest) (*httpProc, error) {
 			return nil, err
 		}
 		stdoutR, stderrR = so, se
+	} else if outputHandle != nil {
+		cmd.Stdout = outputHandle
+		cmd.Stderr = outputHandle
 	}
 
 	p := &httpProc{
@@ -162,6 +181,7 @@ func (d *Daemon) startProc(z *Zone, req *procStartRequest) (*httpProc, error) {
 		Cwd:        cwd,
 		Mode:       mode,
 		OutputFile: outputFileArg,
+		ReadOnly:   req.ReadOnly,
 		Detached:   req.Detach,
 		Owner:      req.Owner,
 		StartedAt:  time.Now(),
@@ -174,6 +194,9 @@ func (d *Daemon) startProc(z *Zone, req *procStartRequest) (*httpProc, error) {
 	d.events.emit(ProcEvent{Zone: z.Name, Proc: p.ID, Type: "proc.start", Argv: req.Argv, Cwd: cwd, Mode: mode})
 
 	if err := cmd.Start(); err != nil {
+		if outputHandle != nil {
+			_ = outputHandle.Close()
+		}
 		p.mu.Lock()
 		p.State = "failed"
 		p.ended = true
@@ -183,6 +206,9 @@ func (d *Daemon) startProc(z *Zone, req *procStartRequest) (*httpProc, error) {
 		close(p.done)
 		d.removeProc(p.ID)
 		return nil, err
+	}
+	if outputHandle != nil {
+		_ = outputHandle.Close()
 	}
 	p.PID = cmd.Process.Pid
 	p.PGID = p.PID
@@ -368,6 +394,7 @@ type procStartRequest struct {
 	Env        map[string]string `json:"env,omitempty"`
 	Mode       string            `json:"mode,omitempty"` // stream (default) | file
 	OutputFile string            `json:"outputFile,omitempty"`
+	ReadOnly   bool              `json:"readOnly,omitempty"`
 	Stdin      bool              `json:"stdin,omitempty"`
 	Detach     bool              `json:"detach,omitempty"`
 	Owner      string            `json:"owner,omitempty"`
@@ -657,7 +684,7 @@ func (d *Daemon) httpZoneListProcs(w http.ResponseWriter, r *http.Request, z *Zo
 		p.mu.Lock()
 		entry := map[string]any{
 			"proc": p.ID, "pid": p.PID, "state": p.State, "argv": p.Argv, "cwd": p.Cwd,
-			"mode": p.Mode, "startedAt": p.StartedAt.UTC().Format(time.RFC3339Nano),
+			"mode": p.Mode, "readOnly": p.ReadOnly, "startedAt": p.StartedAt.UTC().Format(time.RFC3339Nano),
 			"bytes": p.bytes, "lines": p.lines,
 		}
 		if p.ExitCode != nil {
@@ -754,7 +781,7 @@ func (d *Daemon) handleHTTPProc(w http.ResponseWriter, r *http.Request) {
 		p.mu.Lock()
 		entry := map[string]any{
 			"ok": true, "proc": p.ID, "zone": p.Zone, "pid": p.PID, "state": p.State,
-			"argv": p.Argv, "cwd": p.Cwd, "mode": p.Mode, "startedAt": p.StartedAt.UTC().Format(time.RFC3339Nano),
+			"argv": p.Argv, "cwd": p.Cwd, "mode": p.Mode, "readOnly": p.ReadOnly, "startedAt": p.StartedAt.UTC().Format(time.RFC3339Nano),
 			"bytes": p.bytes, "lines": p.lines,
 		}
 		if p.ExitCode != nil {
@@ -1162,3 +1189,39 @@ func (d *Daemon) httpZoneEvents(w http.ResponseWriter, r *http.Request, zone str
 }
 
 var _ = bufio.NewReader
+
+// prepareZoneOutputFile creates the output file's parent directories inside
+// the zone (owned by the zone uid) and opens the file for the daemon to pass
+// as stdout/stderr to a read-only process.
+func prepareZoneOutputFile(z *Zone, file string) (*os.File, error) {
+	home := filepath.Clean(z.Dir())
+	dir := filepath.Clean(filepath.Dir(file))
+	if dir != home && !strings.HasPrefix(dir, home+string(os.PathSeparator)) {
+		return nil, fmt.Errorf("output path %q is outside zone %q", file, z.Name)
+	}
+	rel, err := filepath.Rel(home, dir)
+	if err != nil {
+		return nil, err
+	}
+	cur := home
+	if rel != "." {
+		for _, part := range strings.Split(rel, string(os.PathSeparator)) {
+			if part == "" || part == "." || part == ".." {
+				continue
+			}
+			cur = filepath.Join(cur, part)
+			if err := os.Mkdir(cur, 0o755); err != nil && !os.IsExist(err) {
+				return nil, err
+			}
+			_ = os.Chmod(cur, 0o755)
+			_ = os.Chown(cur, z.UID(), z.UID())
+		}
+	}
+	f, err := os.OpenFile(file, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	_ = os.Chmod(file, 0o644)
+	_ = os.Chown(file, z.UID(), z.UID())
+	return f, nil
+}
