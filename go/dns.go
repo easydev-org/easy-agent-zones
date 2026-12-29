@@ -32,24 +32,32 @@ func newDNSServer(addr, upstream, gwIP string, exists func(string) bool) *dnsSer
 	}
 }
 
-// zoneForQuery returns the zone name if qname is either "<name>.<domain>" or
-// a bare registered zone name. Only registered names match: there is no
-// zero-padding or hyphen alias (zone2 != zone002 != zone-002).
+// zoneForQuery returns the zone name if qname is either "<name>.<domain>",
+// "<port>--<name>.<domain>", or a bare registered zone name (with optional
+// "<port>--" prefix). Only registered names match: there is no zero-padding
+// or hyphen alias (zone2 != zone002 != zone-002).
 func (s *dnsServer) zoneForQuery(qname string) (string, bool) {
 	name := strings.ToLower(strings.TrimSuffix(qname, "."))
 	suffix := "." + s.domain
+	check := func(label string) (string, bool) {
+		zone, _, ok := parseZoneHost(label)
+		if !ok || s.exists == nil || !s.exists(zone) {
+			return "", false
+		}
+		return zone, true
+	}
 	if strings.HasSuffix(name, suffix) {
 		label := strings.TrimSuffix(name, suffix)
-		if label != "" && !strings.Contains(label, ".") && s.exists != nil && s.exists(label) {
-			return label, true
+		if label == "" || strings.Contains(label, ".") {
+			return "", false
 		}
-		return "", false
+		return check(label)
 	}
 	if name == s.domain {
 		return "", false
 	}
-	if !strings.Contains(name, ".") && s.exists != nil && s.exists(name) {
-		return name, true
+	if !strings.Contains(name, ".") {
+		return check(name)
 	}
 	return "", false
 }
