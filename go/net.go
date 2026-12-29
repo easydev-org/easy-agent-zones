@@ -20,7 +20,11 @@ func (d *Daemon) setupBridge() error {
 		d.br = b
 		return nil
 	}
-	br := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: bridgeName}}
+	brAttrs := netlink.LinkAttrs{Name: bridgeName}
+	if zoneMTU > 0 {
+		brAttrs.MTU = zoneMTU
+	}
+	br := &netlink.Bridge{LinkAttrs: brAttrs}
 	if err := netlink.LinkAdd(br); err != nil {
 		return fmt.Errorf("add bridge: %w", err)
 	}
@@ -63,6 +67,11 @@ func (d *Daemon) setupUplink() error {
 	}
 	if err := netlink.LinkSetUp(l); err != nil {
 		return fmt.Errorf("uplink up: %w", err)
+	}
+	if zoneMTU > 0 {
+		if err := netlink.LinkSetMTU(l, zoneMTU); err != nil {
+			logf("WARN: uplink mtu %d: %v", zoneMTU, err)
+		}
 	}
 	defaultDst := &net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}
 	rt := &netlink.Route{
@@ -121,6 +130,11 @@ func (d *Daemon) setupZoneVeth(z *Zone, f *os.File) error {
 	if err := netlink.LinkSetIsolated(v, true); err != nil {
 		logf("WARN: zone %s: set isolated failed: %v", z.Name, err)
 	}
+	if zoneMTU > 0 {
+		if err := netlink.LinkSetMTU(v, zoneMTU); err != nil {
+			logf("WARN: zone %s: veth mtu %d: %v", z.Name, zoneMTU, err)
+		}
+	}
 	if err := netlink.LinkSetUp(v); err != nil {
 		return fmt.Errorf("up %s: %w", vName, err)
 	}
@@ -135,6 +149,11 @@ func (d *Daemon) setupZoneVeth(z *Zone, f *os.File) error {
 	el, err := h.LinkByName(eName)
 	if err != nil {
 		return fmt.Errorf("zone %s: find %s: %w", z.Name, eName, err)
+	}
+	if zoneMTU > 0 {
+		if err := h.LinkSetMTU(el, zoneMTU); err != nil {
+			logf("WARN: zone %s: peer mtu %d: %v", z.Name, zoneMTU, err)
+		}
 	}
 	if err := h.LinkSetUp(el); err != nil {
 		return fmt.Errorf("zone %s: up %s: %w", z.Name, eName, err)

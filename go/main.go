@@ -100,8 +100,13 @@ func runSupervisor(count int) int {
 	startCgroupServer()
 	procHideSetup()
 
-	// Resolve the pod's egress interface for SNAT.
+	// Resolve the pod's egress interface for SNAT, and cap the zone/uplink MTU to
+	// the pod's egress MTU so large TLS packets are not dropped on the path.
 	wan := detectWanIface()
+	if mtu := effectiveMTU(wan); mtu != zoneMTU {
+		zoneMTU = mtu
+		_ = os.Setenv("ZONE_MTU", strconv.Itoa(mtu))
+	}
 
 	// Start holder: re-exec ourselves in a new user + net namespace.
 	cmd := exec.Command(exe, "__holder", strconv.Itoa(count))
@@ -142,6 +147,11 @@ func runSupervisor(count int) int {
 	if err != nil {
 		logf("uplink up-pod: %v", err)
 		return 1
+	}
+	if zoneMTU > 0 {
+		if err := netlink.LinkSetMTU(podLink, zoneMTU); err != nil {
+			logf("WARN: uplink up-pod mtu %d: %v", zoneMTU, err)
+		}
 	}
 	podAddr, _ := netlink.ParseAddr(uplinkPodIP + "/" + uplinkMask)
 	if err := netlink.AddrAdd(podLink, podAddr); err != nil && !isExist(err) {
@@ -235,6 +245,19 @@ func runSupervisor(count int) int {
 	}
 	logf("holder exited cleanly")
 	return 0
+}
+
+// effectiveMTU is the smaller of the configured zone MTU and the egress link's
+// MTU, falling back to the configured value when the link cannot be read.
+func effectiveMTU(wan string) int {
+	mtu := zoneMTU
+	if mtu <= 0 {
+		mtu = 1500
+	}
+	if l, err := netlink.LinkByName(wan); err == nil && l.Attrs().MTU > 0 && l.Attrs().MTU < mtu {
+		mtu = l.Attrs().MTU
+	}
+	return mtu
 }
 
 func detectWanIface() string {

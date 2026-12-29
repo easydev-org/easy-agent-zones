@@ -26,7 +26,11 @@ var (
 	uplinkPodIP  = envOr("ZONE_UPLINK_POD_IP", "10.201.0.254")
 	uplinkMask   = envOr("ZONE_UPLINK_MASK", "16")
 	uplinkNet    = envOr("ZONE_UPLINK_NET", "10.201")
-	dnsUpstream  = envOr("ZONE_DNS_UPSTREAM", "172.18.0.10")
+	// Zone-side link MTU. The pod's egress link may be smaller than the 1500
+	// default (e.g. 1450 on some CNI setups); a larger MTU on the zone veths
+	// lets large TLS responses be black-holed when the path drops fragments.
+	zoneMTU     = envInt("ZONE_MTU", 1450)
+	dnsUpstream = envOr("ZONE_DNS_UPSTREAM", "172.18.0.10")
 
 	uidMapBase  = envInt("ZONE_UIDMAP_BASE", 20001)
 	uidMapCount = envInt("ZONE_UIDMAP_COUNT", maxZones)
