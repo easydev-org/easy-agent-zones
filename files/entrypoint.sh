@@ -14,13 +14,11 @@ rm -rf /root/zones/bin/__pycache__ 2>/dev/null || true
 chmod 755 /root 2>/dev/null || true
 
 # 2. /etc/service（可能被 PVC 覆盖）：补齐 runit 服务定义
-#    zone-network 总是覆盖（启动命令可能随版本变化）
+#    keepalive / zone-network 总是覆盖（设备权限与启动命令可能随版本变化）
 for svc in keepalive zone-network; do
-  if [ ! -x "/etc/service/$svc/run" ] || [ "$svc" = "zone-network" ]; then
-    mkdir -p "/etc/service/$svc"
-    cp -a "/opt/zones/service/$svc/run" "/etc/service/$svc/run"
-    chmod +x "/etc/service/$svc/run"
-  fi
+  mkdir -p "/etc/service/$svc"
+  cp -a "/opt/zones/service/$svc/run" "/etc/service/$svc/run"
+  chmod +x "/etc/service/$svc/run"
 done
 # 旧服务：caddy 已并入 zone-daemon；nix-daemon 在 Ubuntu 镜像中不再需要
 rm -rf /etc/service/sandbox-caddy /etc/service/nix-daemon

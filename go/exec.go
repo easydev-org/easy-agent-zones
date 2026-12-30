@@ -235,6 +235,12 @@ func zoneExecMain(args []string) int {
 			return 1
 		}
 		_ = addPath("/dev", uint64(llReadFile|llReadDir|llWriteFile|llExecute))
+		// The NVIDIA driver names its worker threads by writing
+		// /proc/self/task/<tid>/comm. Without write access there, CUDA
+		// initialization fails with CUDA_ERROR_OPERATING_SYSTEM (304) even
+		// though all /dev/nvidia* nodes are accessible. Allow writes only to
+		// the process's own task directory (it cannot reach other processes).
+		_ = addPath("/proc/self/task", uint64(llReadFile|llReadDir|llWriteFile|llTruncate))
 	}
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
 		fmt.Fprintln(os.Stderr, "zone-exec: no_new_privs:", err)
