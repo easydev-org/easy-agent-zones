@@ -238,9 +238,11 @@ func zoneExecMain(args []string) int {
 		// The NVIDIA driver names its worker threads by writing
 		// /proc/self/task/<tid>/comm. Without write access there, CUDA
 		// initialization fails with CUDA_ERROR_OPERATING_SYSTEM (304) even
-		// though all /dev/nvidia* nodes are accessible. Allow writes only to
-		// the process's own task directory (it cannot reach other processes).
-		_ = addPath("/proc/self/task", uint64(llReadFile|llReadDir|llWriteFile|llTruncate))
+		// though all /dev/nvidia* nodes are accessible. A Landlock rule on
+		// /proc/self/task would bind to the zone-daemon's task directory (the
+		// path is resolved before exec), so allow the proc tree instead; normal
+		// proc permissions still restrict writes to the zone uid's own entries.
+		_ = addPath("/proc", uint64(llReadFile|llReadDir|llWriteFile|llTruncate))
 	}
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
 		fmt.Fprintln(os.Stderr, "zone-exec: no_new_privs:", err)
