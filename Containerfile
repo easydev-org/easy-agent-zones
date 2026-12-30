@@ -50,6 +50,9 @@ ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8
 #   runit      runsvdir / runsv / sv（PID 1 + 每 zone 服务管理）
 #   ripgrep    所有 zone 共享的 rg（grep/glob/fs.find）
 #   apt/dpkg   pod 共享的 Ubuntu 包管理（通过 root 侧 apt 助手执行）
+#   GL/Vulkan  通用 GLVND + Mesa 用户态库/驱动（无显卡时提供软件渲染；
+#              有 NVIDIA 设备时由 NVIDIA runtime 注入 libEGL_nvidia/libGLX_nvidia
+#              和 ICD，与这里的 GLVND 分发层配合使用）
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
@@ -59,6 +62,17 @@ RUN apt-get update \
         coreutils \
         procps \
         iproute2 \
+        libegl1 \
+        libegl-mesa0 \
+        libgles2 \
+        libgl1 \
+        libgl1-mesa-dri \
+        libglx0 \
+        libglx-mesa0 \
+        libvulkan1 \
+        mesa-vulkan-drivers \
+        mesa-utils \
+        vulkan-tools \
     && rm -rf /var/lib/apt/lists/* \
     && ls -la /usr/bin/runsvdir /usr/bin/runsv /usr/bin/sv /usr/bin/rg
 
